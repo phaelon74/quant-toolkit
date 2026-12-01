@@ -493,6 +493,10 @@ def main():
                         help="Ignore model.safetensors.index.json and scan local safetensors files instead.")
     parser.add_argument("--output-shard-size-gib", type=float, default=None,
                         help="Stream and normalize output into shards of approximately this size in GiB.")
+    parser.add_argument("--extra-files-source",
+                        help="Directory or model ID to fill in config/tokenizer/processor files that the "
+                             "source lacks (e.g. a base model for a fine-tune that ships no "
+                             "preprocessor_config.json). Never overwrites a file already copied.")
     parser.add_argument("--mimo-deinterleave-qkv", action="store_true",
                         help="Normalize MiMo-V2 TP-packed fused QKV rows to canonical [Q][K][V] order.")
     parser.add_argument("--mimo-qkv-tp-size", type=int, default=4,
@@ -682,15 +686,38 @@ def main():
         except Exception as e:
             print(f"  Skipping {src.name}: {e}")
 
+    if args.extra_files_source:
+        extra_dir = Path(args.extra_files_source)
+        if not extra_dir.is_dir():
+            print(f"Resolving extra files source {args.extra_files_source} from HuggingFace cache...")
+            extra_dir = resolve_model_dir(args.extra_files_source)
+        print(f"Filling in missing config/tokenizer/processor files from {extra_dir}...")
+        for src in extra_dir.rglob('*'):
+            if not src.is_file() or src.suffix not in COPY_EXTS or 'safetensors' in src.name:
+                continue
+            rel_path = src.relative_to(extra_dir)
+            dst = Path(output_dir) / rel_path
+            # config.json must come from the checkpoint being dequantized: the
+            # base model's config would silently describe different weights.
+            if dst.exists() or src.name == 'config.json':
+                continue
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy(src, dst)
+            print(f"  + {rel_path}")
+
     if output_config is None:
         config_path = Path(output_dir) / "config.json"
         if config_path.exists():
             with open(config_path) as f:
                 output_config = json.load(f)
+    # Only MiMo-V2 gets synthesized processor configs. This used to fire for any
+    # model without a preprocessor_config.json, which wrote MiMo's image
+    # normalization into unrelated VL checkpoints (e.g. GLM-5.3-Flash).
     if output_config is not None and output_config.get("model_type") == "mimo_v2":
         write_mimo_processor_configs(Path(output_dir), output_config)
     elif output_config is not None and not (Path(output_dir) / "preprocessor_config.json").exists():
-        write_mimo_processor_configs(Path(output_dir), output_config)
+        print(f"  NOTE: no preprocessor_config.json for model_type={output_config.get('model_type')!r}; "
+              "pass --extra-files-source if this is a multimodal model.")
 
     print(f"\n{'='*80}")
     print(f"Dequantized checkpoint saved to: {output_dir}")

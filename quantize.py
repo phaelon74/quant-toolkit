@@ -18,6 +18,7 @@ import modelopt.torch.quantization as mtq
 import logging
 
 from models import load_config, AVAILABLE_MODELS
+from quant_cfg import apply_quant_overrides, expand_enable_overrides
 from models.mimo_v25_visual import (
     build_mimo_processor,
     precompute_mimo_visual_embeds_for_batches,
@@ -414,7 +415,12 @@ print(f"{'='*60}")
 text_chat_template_counts = defaultdict(int)
 
 
-def _apply_text_chat_template(messages):
+def _apply_text_chat_template(messages, tools=None):
+    # Samples built with the tool_calling formatter carry their tool schemas,
+    # so the template renders its real <tools>/<tool_call> tokens.
+    extra = {"tools": tools} if tools else {}
+    if tools:
+        text_chat_template_counts["with_tools"] += 1
     final_role = messages[-1].get("role") if messages else None
     if final_role == "assistant":
         text_chat_template_counts["assistant_continuation"] += 1
@@ -423,6 +429,7 @@ def _apply_text_chat_template(messages):
             tokenize=False,
             add_generation_prompt=False,
             continue_final_message=True,
+            **extra,
         )
 
     text_chat_template_counts["generation_prompt"] += 1
@@ -430,6 +437,7 @@ def _apply_text_chat_template(messages):
         messages,
         tokenize=False,
         add_generation_prompt=True,
+        **extra,
     )
 
 
@@ -441,7 +449,7 @@ def iter_prompts(path, limit=None):
             j = json.loads(line)
             if "messages" in j:
                 try:
-                    yield _apply_text_chat_template(j["messages"])
+                    yield _apply_text_chat_template(j["messages"], j.get("tools"))
                 except Exception:
                     texts = [m["content"] for m in j["messages"] if m.get("role") == "user"]
                     if texts:
@@ -1004,64 +1012,6 @@ def forward_loop(m):
 # ---------------------------------------------------------------------------
 # Quantize.
 # ---------------------------------------------------------------------------
-
-def _base_quantizer_attrs(base_qcfg, pattern):
-    """Return the preset's attrs for ``pattern`` from either quant_cfg layout."""
-    quant_cfg = base_qcfg["quant_cfg"]
-    if not isinstance(quant_cfg, list):
-        return copy.deepcopy(quant_cfg[pattern])
-    for entry in reversed(quant_cfg):
-        if entry.get("quantizer_name") == pattern and "cfg" in entry:
-            attrs = copy.deepcopy(entry["cfg"])
-            if "enable" in entry:
-                attrs["enable"] = entry["enable"]
-            return attrs
-    raise KeyError(f"{pattern} not found in base quant_cfg")
-
-
-def expand_enable_overrides(base_qcfg, overrides):
-    """Expand bare ``{"enable": True}`` re-enables into full preset attrs.
-
-    Adapters such as MiMo-V2.5 and MiniMax-M3 disable every weight/input
-    quantizer and then re-enable a subset. In the dict layout an assignment
-    replaces the whole entry, so a bare enable would lose num_bits and
-    block_sizes. Expanding is harmless in the list layout too.
-    """
-    expanded = {}
-    for pattern, override in overrides.items():
-        if override == {"enable": True}:
-            if pattern.endswith("weight_quantizer"):
-                override = _base_quantizer_attrs(base_qcfg, "*weight_quantizer")
-                override["enable"] = True
-            elif pattern.endswith("input_quantizer"):
-                override = _base_quantizer_attrs(base_qcfg, "*input_quantizer")
-                override["enable"] = True
-        expanded[pattern] = override
-    return expanded
-
-
-def apply_quant_overrides(qcfg, overrides):
-    """Apply ``{pattern: attrs}`` overrides to either quant_cfg layout.
-
-    ModelOpt 0.44 changed quant_cfg from a pattern-keyed dict into an ordered
-    list of QuantizerCfgEntry where later entries win, so appending reproduces
-    the precedence the old dict assignment had.
-    """
-    quant_cfg = qcfg["quant_cfg"]
-    if not isinstance(quant_cfg, list):
-        for pattern, attrs in overrides.items():
-            quant_cfg[pattern] = attrs
-        return
-
-    for pattern, attrs in overrides.items():
-        attrs = dict(attrs)
-        entry = {"quantizer_name": pattern}
-        if "enable" in attrs:
-            entry["enable"] = attrs.pop("enable")
-        if attrs:
-            entry["cfg"] = attrs
-        quant_cfg.append(entry)
-
 
 base_qcfg = copy.deepcopy(cfg.get_base_quant_cfg())
 qcfg = copy.deepcopy(base_qcfg)

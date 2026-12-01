@@ -232,6 +232,51 @@ def _format_indices(indices):
     return ", ".join(ranges)
 
 
+def patch_quant_fused_experts_setup_for_meta():
+    """Monkey-patch _QuantFusedExperts._setup to handle meta tensors lazily.
+
+    Module-level so the layerwise calibrator can use it without a
+    StreamingModelLoader instance.
+    """
+    from moe_registry import _QuantFusedExperts
+
+    if getattr(_QuantFusedExperts, "_streaming_patch_applied", False):
+        return
+
+    original_setup = _QuantFusedExperts._setup
+
+    def patched_setup(self_expert):
+        if self_expert.gate_up_proj.device == torch.device("meta"):
+            # Meta device — create per-expert Linear structure on meta,
+            # actual data will be loaded by the streaming hook on demand.
+            I = self_expert.intermediate_dim
+            H = self_expert.hidden_dim
+
+            with init_empty_weights():
+                gate_proj = nn.ModuleList(
+                    [nn.Linear(H, I, bias=False) for _ in range(self_expert.num_experts)]
+                )
+                up_proj = nn.ModuleList(
+                    [nn.Linear(H, I, bias=False) for _ in range(self_expert.num_experts)]
+                )
+                down_proj = nn.ModuleList(
+                    [nn.Linear(I, H, bias=False) for _ in range(self_expert.num_experts)]
+                )
+
+            delattr(self_expert, "gate_up_proj")
+            delattr(self_expert, "down_proj")
+            self_expert.gate_proj = gate_proj
+            self_expert.up_proj = up_proj
+            self_expert.down_proj = down_proj
+            self_expert._needs_lazy_unfuse = True
+        else:
+            original_setup(self_expert)
+            self_expert._needs_lazy_unfuse = False
+
+    _QuantFusedExperts._setup = patched_setup
+    _QuantFusedExperts._streaming_patch_applied = True
+
+
 class StreamingModelLoader:
     """Load and manage a large model with streaming execution on GPU 0."""
 
@@ -851,44 +896,7 @@ class StreamingModelLoader:
             gc.collect()
 
     def _patch_quant_fused_experts_setup(self):
-        """Monkey-patch _QuantFusedExperts._setup to handle meta tensors lazily."""
-        from moe_registry import _QuantFusedExperts
-
-        if getattr(_QuantFusedExperts, "_streaming_patch_applied", False):
-            return
-
-        original_setup = _QuantFusedExperts._setup
-
-        def patched_setup(self_expert):
-            if self_expert.gate_up_proj.device == torch.device("meta"):
-                # Meta device — create per-expert Linear structure on meta,
-                # actual data will be loaded by the streaming hook on demand.
-                I = self_expert.intermediate_dim
-                H = self_expert.hidden_dim
-
-                with init_empty_weights():
-                    gate_proj = nn.ModuleList(
-                        [nn.Linear(H, I, bias=False) for _ in range(self_expert.num_experts)]
-                    )
-                    up_proj = nn.ModuleList(
-                        [nn.Linear(H, I, bias=False) for _ in range(self_expert.num_experts)]
-                    )
-                    down_proj = nn.ModuleList(
-                        [nn.Linear(I, H, bias=False) for _ in range(self_expert.num_experts)]
-                    )
-
-                delattr(self_expert, "gate_up_proj")
-                delattr(self_expert, "down_proj")
-                self_expert.gate_proj = gate_proj
-                self_expert.up_proj = up_proj
-                self_expert.down_proj = down_proj
-                self_expert._needs_lazy_unfuse = True
-            else:
-                original_setup(self_expert)
-                self_expert._needs_lazy_unfuse = False
-
-        _QuantFusedExperts._setup = patched_setup
-        _QuantFusedExperts._streaming_patch_applied = True
+        patch_quant_fused_experts_setup_for_meta()
 
     def _install_hooks(self, model):
         """Register streaming forward hooks on each decoder layer."""

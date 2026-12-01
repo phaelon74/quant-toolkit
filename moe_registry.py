@@ -178,6 +178,76 @@ def register_glm5_moe_for_quantization():
 
 
 # ---------------------------------------------------------------------------
+# GLM-5.3-Flash (glm5_next, native transformers >= 5.16).
+# ---------------------------------------------------------------------------
+
+class _QuantGlm5NextMoE(_QuantSparseMoe):
+    """Keep GLM-5.3's own routing: fp32 sigmoid scores, noaux_tc bias, top-8.
+
+    ModelOpt's sparse-MoE wrapper can reroute calibration tokens. Bypassing it
+    keeps natural top-k routing, so expert input amaxes reflect real traffic.
+    """
+
+    @property
+    def num_experts(self):
+        return self.experts.num_experts
+
+    def forward(self, hidden_states):
+        return super(_QuantSparseMoe, self).forward(hidden_states)
+
+    def layer_sync_moe_local_experts_amax(self, sync_weight_amax=False):
+        """Keep per-expert input amaxes; do not let ModelOpt flatten them.
+
+        ModelOpt 0.46's max_calibrate calls this after calibration, and the
+        default (sync_moe_expert_amax) overwrites every expert's input amax
+        with the layer-wide max and iterates ``self.experts`` as a ModuleList,
+        which the unfused projection-first layout is not. Per-expert values
+        are never worse: a serving kernel that wants one shared scale can take
+        the max itself. quantize_layerwise.postprocess_input_amax ties gate/up
+        and fills experts that routing never selected.
+        """
+        del sync_weight_amax
+
+
+class _QuantGlm5NextExperts(_QuantFusedExperts):
+    """Per-expert nn.Linear view of Glm5NextTextExperts.
+
+    The HF experts clamp before the activation: gate to max=swiglu_limit and up
+    to [-swiglu_limit, swiglu_limit], then silu(gate) * up. The shared
+    _QuantFusedExperts fallback is plain act_fn(gate) * up, which would feed
+    down_proj unclamped values and inflate its input amax.
+    """
+
+    def _apply_gate_up(self, gate, up):
+        limit = self.swiglu_limit
+        gate = gate.clamp(min=None, max=limit)
+        up = up.clamp(min=-limit, max=limit)
+        return torch.nn.functional.silu(gate) * up
+
+
+def register_glm5_next_moe_for_quantization():
+    """Register GLM-5.3-Flash (glm5_next) MoE classes with modelopt."""
+    try:
+        from transformers.models.glm5_next.modeling_glm5_next import (
+            Glm5NextTextExperts,
+            Glm5NextTextMoE,
+        )
+    except ImportError as exc:
+        raise SystemExit(
+            "transformers has no glm5_next model; GLM-5.3-Flash needs transformers>=5.16 "
+            f"({exc})"
+        )
+
+    if QuantModuleRegistry.get(Glm5NextTextMoE) is None:
+        QuantModuleRegistry.register({Glm5NextTextMoE: "Glm5NextTextMoE"})(_QuantGlm5NextMoE)
+
+    if QuantModuleRegistry.get(Glm5NextTextExperts) is None:
+        QuantModuleRegistry.register({Glm5NextTextExperts: "Glm5NextTextExperts"})(_QuantGlm5NextExperts)
+
+    print("✓ Registered GLM-5.3-Flash (glm5_next) MoE for quantization")
+
+
+# ---------------------------------------------------------------------------
 # Qwen3.5 MoE.
 # ---------------------------------------------------------------------------
 
