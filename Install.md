@@ -36,7 +36,11 @@ Do this on **Linux x86_64 with NVIDIA GPUs**. A Windows checkout is fine for edi
 | Python                 | **3.12**                             | `requires-python = ">=3.12"`. ModelOpt's own docs call 3.12 the production default; 3.10 support is being dropped.            |
 | PyTorch + torchvision  | **CUDA 13.0 wheels** (`cu130` index) | CUDA 13 covers `sm_120` (RTX PRO 6000 Blackwell). Getting a default-PyPI CPU wheel is the single most common install mistake. |
 | nvidia-modelopt | `==0.46.0`                           | Newest tagged release. Was previously an unpinned git URL, which is a moving target — see §7. No `[torch]` extra: 0.46.0 does not define one and the torch subpackage is in the base distribution. |
+<<<<<<< HEAD
 | transformers           | `==5.5.3`                            | Exact pin in `pyproject.toml`. ModelOpt 0.46's floor is 4.57.                                                                 |
+=======
+| transformers           | `>=5.12.0`                           | Floor from upstream (MiMo-V2.5 / MiniMax-M3 / GLM-5.2 support). ModelOpt 0.46's floor is 4.57. Not yet re-verified with 0.46. |
+>>>>>>> d86dc56a6635358502611b3e59004c28bc5724a1
 | Calibration JSONL      | Git LFS under `data/`                | `data/**/*.jsonl` is LFS in `.gitattributes`.                                                                                 |
 
 
@@ -182,7 +186,11 @@ The `pytorch-cu130` index in `pyproject.toml` is marked `explicit = true`, which
 
 The first command also pulls `setuptools==78.1.0` from the PyTorch mirror, because `--index-url` replaces PyPI for that one invocation. The second command upgrades it to the `>=80` that ModelOpt requires. Confirm with `uv pip show setuptools` if a later step complains.
 
+<<<<<<< HEAD
 The second command pulls `nvidia-modelopt==0.46.0`, `transformers==5.5.3`, `accelerate`, `safetensors`, `sentencepiece`, `protobuf`, `pillow`, and `requests`, and upgrades `setuptools` to 84.x.
+=======
+The second command pulls `nvidia-modelopt==0.46.0`, `transformers>=5.12.0`, `accelerate`, `safetensors`, `sentencepiece`, `protobuf`, `pillow`, and `requests`, and upgrades `setuptools` to 84.x.
+>>>>>>> d86dc56a6635358502611b3e59004c28bc5724a1
 
 ### With pip
 
@@ -323,7 +331,11 @@ Expected on the reference box:
   gpu count                  4
     gpu0                     NVIDIA RTX PRO 6000 Blackwell...  sm_120, 96 GiB
     ...
+<<<<<<< HEAD
   transformers               5.5.3
+=======
+  transformers               5.12.x (or newer)
+>>>>>>> d86dc56a6635358502611b3e59004c28bc5724a1
 
 === ModelOpt ===
   nvidia-modelopt            0.46.0
@@ -590,7 +602,11 @@ Serving command and flags: [Behemoth-123B_v2_R1.md §7](Behemoth-123B_v2_R1.md).
 | `Multiple top-level packages discovered in a flat-layout: ['data', 'models', 'configs']` | `pyproject.toml` was missing both a `[build-system]` table and an explicit package list, so setuptools fell back to `build_meta:__legacy__` and tried to auto-discover packages. It found three candidate directories and refused to guess. **Fix:** the current `pyproject.toml` declares `[build-system]` with `setuptools>=80` and `[tool.setuptools] packages = ["models"]`. |
 | `No module named 'modelopt'`                                     | venv not activated, or `pip install -e .` failed. Re-run and read the resolver output.                                  |
 | `torch.cuda.is_available()` is `False`, `version.cuda` is `None` | CPU-only wheel. Install Torch from the cu130 index **before** `pip install -e .` (§5).                                  |
+<<<<<<< HEAD
 | Resolver conflict on `transformers`                              | ModelOpt 0.46's floor is 4.57 and the repo pins `==5.5.3`. Do not loosen both at once; change one and re-run the probe. |
+=======
+| Resolver conflict on `transformers`                              | ModelOpt 0.46's floor is 4.57 and the repo requires `>=5.12.0`. Do not loosen both at once; change one and re-run the probe. |
+>>>>>>> d86dc56a6635358502611b3e59004c28bc5724a1
 | `CUDA capability` / driver too old                               | Upgrade the NVIDIA driver to a CUDA 13-capable release.                                                                 |
 | Calibration JSONL is ~130 bytes                                  | `git lfs install && git lfs pull`.                                                                                      |
 | `No module named 'yaml'` / `'datasets'`                          | `uv pip install datasets pyyaml` (§6).                                                                                  |

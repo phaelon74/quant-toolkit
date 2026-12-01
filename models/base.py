@@ -1,5 +1,4 @@
 from dataclasses import dataclass, field
-from typing import Callable
 
 
 # Shared quant overrides: disable attention weights/inputs, keep FP8 KV cache.
@@ -19,6 +18,11 @@ class ModelQuantConfig:
     streaming: bool = False
     extra_quant_overrides: dict = field(default_factory=dict)
     extra_mtp_prefixes: list = field(default_factory=list)
+<<<<<<< HEAD
+=======
+    preserve_remote_code: bool = False
+    processor_trust_remote_code: bool | None = None
+>>>>>>> d86dc56a6635358502611b3e59004c28bc5724a1
     # Name of the mtq preset to start from, e.g. "NVFP4_OMLP_ONLY_CFG".
     base_quant_cfg: str = "NVFP4_DEFAULT_CFG"
 
@@ -42,6 +46,11 @@ class ModelQuantConfig:
     def register_moe(self):
         """Register MoE QuantModules if needed. Override in subclasses."""
         pass
+
+    def get_processor_trust_remote_code(self) -> bool:
+        if self.processor_trust_remote_code is None:
+            return self.trust_remote_code
+        return self.processor_trust_remote_code
 
     def get_all_quant_overrides(self) -> dict:
         overrides = dict(COMMON_QUANT_OVERRIDES)
