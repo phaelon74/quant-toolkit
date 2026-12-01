@@ -174,6 +174,11 @@ uv pip install -e .
 
 `uv.lock` is gitignored, so use `uv pip install -e .`, not `uv sync`.
 
+**GLM-5.3-Flash and its fine-tunes** (`glm5_next`, e.g. GLM-Steam-320B) need the `glm53` extra:
+`uv pip install -e ".[glm53]"`. It adds a newer transformers with native `glm5_next`, plus `flash-linear-attention`,
+which provides the KDA kernels; `quantize_layerwise.py` refuses to run without them. It also adds `datasets`/`pyyaml`
+for the calibration builder. See `GLM-Steam-320B.md`.
+
 **Why two commands.** `[tool.uv.sources]` routes `torch` and `torchvision` to the `pytorch-cu130` index, but `tool.uv.sources` is a *project-mode* mechanism and `uv pip install` is the pip-compatible interface, which does not reliably apply it. Installing Torch first makes the CUDA build deterministic; the second command then sees `torch>=2.10` already satisfied and leaves it alone.
 
 The `pytorch-cu130` index in `pyproject.toml` is marked `explicit = true`, which confines it to packages that name it. This is load-bearing — see §12 if you hit a `setuptools` resolution error.

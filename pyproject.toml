@@ -24,6 +24,24 @@ dependencies = [
     "transformers>=5.12.0",
 ]
 
+[project.optional-dependencies]
+# GLM-5.3-Flash (glm5_next) and its fine-tunes, e.g. GLM-Steam-320B. Kept out
+# of the base set so other models keep the verified transformers floor.
+#   * transformers: native glm5_next (GLM-5.3-Flash's config was saved by
+#     5.16; the toolkit's glm5_next path is tested against 5.17).
+#   * flash-linear-attention supplies the KDA kernels. Without it transformers
+#     falls back to a Python-loop reference implementation that is orders of
+#     magnitude too slow for calibration; quantize_layerwise.py refuses to run.
+#   * datasets/pyyaml build the calibration set.
+# causal-conv1d is deliberately absent: it compiles CUDA at install time and
+# is optional (the F.conv1d fallback is fine for prefill-only calibration).
+glm53 = [
+    "transformers>=5.16",
+    "flash-linear-attention",
+    "datasets",
+    "pyyaml",
+]
+
 # This is an application run from the repo root, not a library. `models` is the
 # only importable package; quantize.py, export_hf.py and friends are top-level
 # scripts resolved through the working directory. Declare the package explicitly
