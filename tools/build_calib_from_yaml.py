@@ -344,7 +344,7 @@ def _from_openai(example) -> tuple[list, list] | None:
             break
     if raw is None:
         return None
-    tools = _norm_tools(example.get("tools") or example.get("functions"))
+    tools = _norm_tools(example.get("tools") or example.get("functions") or example.get("available_tools"))
     msgs = []
     for turn in raw:
         role = str(turn.get("role", "")).lower()

@@ -1,0 +1,40 @@
+# Calibration for TheDrummer/GLM-Steam-320B-A18B-v2 (GLM-5.3-Flash fine-tune),
+# consumed by quantize_layerwise.py. Only routed-expert input amaxes are
+# calibrated (static NVFP4 input scales for prefill A4).
+#
+# Build the inputs first:
+#   python tools/build_calib_from_yaml.py --yaml data/glm_steam_320b_calib.yaml \
+#       --output data/text/glm_steam_320b_calib.jsonl --think-tag think
+#   python tools/build_mm_calib.py --output data/multimodal/glm_steam_vision_calib.jsonl \
+#       --image-dir data/multimodal/images --count 730 --with-captions \
+#       --hf-source HuggingFaceM4/ChartQA:train:image:query:label:250
+#
+# Mix (14,000 samples): 40% creative, 15% RP, 20% code + agentic tool use,
+# 10% reasoning, 8% breadth, 7% vision. See data/glm_steam_320b_calib.yaml.
+#
+# There is no batch size here: quantize_layerwise.py runs every sample at
+# batch 1 with no padding, and sizes chunks by --chunk-gib of host RAM.
+# max_len truncates text samples; image samples longer than max_len are
+# skipped rather than truncated (a cut could orphan image placeholder tokens).
+
+[[dataset]]
+path = "text/glm_steam_320b_calib_4096.jsonl"
+max_len = 4096
+
+[[dataset]]
+path = "text/glm_steam_320b_calib_8192.jsonl"
+max_len = 8192
+
+# Code bucket, second half: the repo's existing agentic-coding set
+# (system/user/assistant chat, ~3.3 KB per sample).
+[[dataset]]
+path = "text/agentic_coding_calib_v3.jsonl"
+max_len = 4096
+limit = 800
+
+# Vision bucket: COCO images (captions as answers) + ChartQA, through the BF16
+# vision tower, so routed experts see image-token activations.
+[[dataset]]
+path = "multimodal/glm_steam_vision_calib.jsonl"
+max_len = 8192
+multimodal = true

@@ -1,0 +1,407 @@
+calibration_set:
+
+  # =====================================================
+  # GLM-STEAM-320B-A18B-v2 — NVFP4 ROUTED-EXPERT CALIBRATION
+  # TheDrummer's creative-writing / RP fine-tune of
+  # zai-org/GLM-5.3-Flash (glm5_next, 288 routed experts).
+  # =====================================================
+  #
+  # Built from data/behemoth_r1_123b_calib.yaml (same validated
+  # sources, columns and formatters) with two new buckets, so the
+  # quant keeps the fine-tune's prose AND the base model's coding,
+  # agentic tool use and vision.
+  #
+  # Only routed-expert *input* amaxes come from this data (static
+  # NVFP4 input scales for prefill A4). Every token reaches only 8
+  # of 288 experts per layer, so breadth of domains matters as
+  # much as volume: an expert that never sees its kind of token
+  # gets a scale fitted to someone else's traffic.
+  #
+  # Build:
+  #   python tools/check_calib_spec.py --yaml data/glm_steam_320b_calib.yaml
+  #     (expect 3 known false positives inherited from the Behemoth spec:
+  #      Gryphe/Opus-WritingPrompts and Gryphe/Sonnet3.5-Charcard-Roleplay
+  #      return 501 and AI-MO/NuminaMath-CoT 404 from the datasets-server
+  #      metadata API, but all three are plain, ungated JSONL/parquet repos
+  #      that load_dataset reads normally.)
+  #   python tools/build_calib_from_yaml.py \
+  #       --yaml data/glm_steam_320b_calib.yaml \
+  #       --output data/text/glm_steam_320b_calib.jsonl --think-tag think
+  #
+  # Not in this file (added directly in configs/calib_glm_steam_320b.toml):
+  #   * 800 samples of data/text/agentic_coding_calib_v3.jsonl (code bucket)
+  #   * ~980 image samples from tools/build_mm_calib.py (vision bucket)
+  #
+  # --think-tag think: GLM's template splits <think>...</think> out of
+  # assistant content itself, and every non-reasoning assistant turn
+  # gets an empty <think></think>, matching how the model was trained.
+  # =====================================================
+
+  max_seq_length: 4096
+  shuffle: true
+  seed: 42
+
+  # =====================================================
+  # Category Summary (14,000 samples incl. TOML-only sources)
+  # =====================================================
+  # CREATIVE WRITING        5,600   40%   [PRIMARY]
+  # ROLEPLAY                2,100   15%
+  # CODE + AGENTIC          2,800   20%   (800 code from local JSONL)
+  # GENERAL REASONING       1,400   10%
+  # GENERAL BREADTH         1,120    8%
+  # VISION                   ~980    7%   (tools/build_mm_calib.py)
+  # =====================================================
+
+  datasets:
+
+    # ================================================
+    # CREATIVE WRITING — 5,600 (Behemoth sources x ~0.58)
+    # Long-form books/screenplays keep their 8192 budget.
+    # ================================================
+
+    - dataset: Gryphe/Opus-WritingPrompts
+      bucket: creative_writing
+      split: train
+      columns: [conversations]
+      formatter: sharegpt
+      num_samples: 1000
+    - dataset: euclaise/writingprompts
+      bucket: creative_writing
+      split: train
+      columns: [prompt, story]
+      formatter: prompt_answer
+      num_samples: 820
+    - dataset: Gryphe/ChatGPT-4o-Writing-Prompts
+      bucket: creative_writing
+      split: train
+      columns: [conversations]
+      formatter: sharegpt
+      num_samples: 760
+    - dataset: sam-paech/gutenberg3-generalfiction-scifi-fantasy-romance-adventure-dpo
+      bucket: creative_writing
+      split: train
+      columns: [chosen]
+      formatter: chat_completion
+      num_samples: 580
+    - dataset: anthracite-org/nopm_claude_writing_fixed
+      bucket: creative_writing
+      split: train
+      columns: [conversations]
+      formatter: sharegpt
+      num_samples: 520
+    - dataset: fabraz/writingPromptAug
+      bucket: creative_writing
+      split: train
+      columns: [text]
+      formatter: raw_text
+      num_samples: 470
+    - dataset: PocketDoc/Dans-Prosemaxx-Adventure
+      bucket: creative_writing
+      split: train
+      columns: [conversations]
+      formatter: sharegpt
+      num_samples: 340
+    - dataset: lucadiliello/bookcorpusopen
+      bucket: creative_writing
+      split: train
+      columns: [text]
+      formatter: raw_text
+      num_samples: 520
+      streaming: true
+      max_seq_length: 8192
+    - dataset: IsmaelMousa/movies
+      bucket: creative_writing
+      split: train
+      columns: [Script, Name]
+      formatter: raw_text
+      num_samples: 180
+      max_seq_length: 8192
+    - dataset: merve/poetry
+      bucket: creative_writing
+      split: train
+      columns: [content]
+      formatter: raw_text
+      num_samples: 150
+    - dataset: Abirate/english_quotes
+      bucket: creative_writing
+      split: train
+      columns: [quote]
+      formatter: raw_text
+      num_samples: 90
+    - dataset: fabiochiu/medium-articles
+      bucket: creative_writing
+      split: train
+      columns: [content, title]
+      formatter: raw_text
+      num_samples: 90
+      streaming: true
+    - dataset: sgoel9/paul_graham_essays
+      bucket: creative_writing
+      split: train
+      columns: [text, title]
+      formatter: raw_text
+      num_samples: 80
+
+    # ================================================
+    # ROLEPLAY — 2,100
+    # ================================================
+
+    - dataset: Gryphe/Sonnet3.5-Charcard-Roleplay
+      bucket: roleplay
+      split: train
+      columns: [conversations]
+      formatter: sharegpt
+      num_samples: 760
+    - dataset: anthracite-org/stheno-filtered-v1.1
+      bucket: roleplay
+      split: train
+      columns: [conversations]
+      formatter: sharegpt
+      num_samples: 650
+    - dataset: anthracite-org/kalo-opus-instruct-22k-no-refusal
+      bucket: roleplay
+      split: train
+      columns: [conversations]
+      formatter: sharegpt
+      num_samples: 440
+    - dataset: zerofata/Roleplay-Anime-Characters
+      bucket: roleplay
+      split: train
+      columns: [messages]
+      formatter: chat_completion
+      num_samples: 177
+    - dataset: PocketDoc/Dans-Kinomaxx-VanillaBackrooms
+      bucket: roleplay
+      split: train
+      columns: [conversations]
+      formatter: sharegpt
+      num_samples: 73
+
+    # ================================================
+    # GENERAL REASONING — 1,400 (with <think> traces)
+    # ================================================
+
+    - dataset: open-thoughts/OpenThoughts-114k
+      bucket: reasoning
+      split: train
+      columns: [conversations]
+      formatter: sharegpt
+      num_samples: 460
+    - dataset: nvidia/OpenMathReasoning
+      bucket: reasoning
+      split: cot
+      columns: [problem, generated_solution]
+      formatter: prompt_answer
+      num_samples: 220
+      streaming: true
+    - dataset: AI-MO/NuminaMath-CoT
+      bucket: reasoning
+      split: train
+      columns: [problem, solution]
+      formatter: prompt_answer
+      num_samples: 180
+    - dataset: nvidia/OpenScienceReasoning-2
+      bucket: reasoning
+      split: train
+      columns: [input, output]
+      formatter: prompt_answer
+      num_samples: 170
+      streaming: true
+    - dataset: PJMixers/grimulkan_theory-of-mind-ShareGPT
+      bucket: reasoning
+      split: train
+      columns: [conversations]
+      formatter: sharegpt
+      num_samples: 150
+    - dataset: PJMixers/grimulkan_physical-reasoning-ShareGPT
+      bucket: reasoning
+      split: train
+      columns: [conversations]
+      formatter: sharegpt
+      num_samples: 120
+    - dataset: garage-bAInd/Open-Platypus
+      bucket: reasoning
+      split: train
+      columns: [instruction, output]
+      formatter: prompt_answer
+      num_samples: 100
+
+    # ================================================
+    # GENERAL BREADTH — 1,120
+    # ================================================
+
+    - dataset: HuggingFaceH4/ultrachat_200k
+      bucket: breadth
+      split: train_sft
+      columns: [messages]
+      formatter: chat_completion
+      num_samples: 210
+    - dataset: databricks/databricks-dolly-15k
+      bucket: breadth
+      split: train
+      columns: [instruction, response]
+      formatter: prompt_answer
+      num_samples: 140
+    - dataset: HuggingFaceH4/no_robots
+      bucket: breadth
+      split: train
+      columns: [messages]
+      formatter: chat_completion
+      num_samples: 105
+    - dataset: neuralmagic/calibration
+      bucket: breadth
+      subset: LLM
+      split: train
+      columns: [messages]
+      formatter: chat_completion
+      num_samples: 105
+    - dataset: ruggsea/stanford-encyclopedia-of-philosophy_instruct
+      bucket: breadth
+      split: train
+      columns: [question, answer]
+      formatter: prompt_answer
+      num_samples: 90
+    - dataset: FreedomIntelligence/SocraticChat
+      bucket: breadth
+      split: train
+      columns: [conversations]
+      formatter: sharegpt
+      num_samples: 85
+    - dataset: nvidia/HelpSteer
+      bucket: breadth
+      split: train
+      columns: [prompt, response]
+      formatter: prompt_answer
+      num_samples: 75
+    - dataset: OpenMed/Medical-Reasoning-SFT-GPT-OSS-120B
+      bucket: breadth
+      split: train
+      columns: [messages]
+      formatter: chat_completion
+      num_samples: 70
+      streaming: true
+    - dataset: Alignment-Lab-AI/Lawyer-Instruct
+      bucket: breadth
+      split: train
+      columns: [instruction, output]
+      formatter: prompt_answer
+      num_samples: 65
+    - dataset: gbharti/finance-alpaca
+      bucket: breadth
+      split: train
+      columns: [instruction, output]
+      formatter: prompt_answer
+      num_samples: 55
+    - dataset: HuggingFaceH4/Multilingual-Thinking
+      bucket: breadth
+      split: train
+      columns: [user]
+      formatter: raw_text
+      num_samples: 50
+    - dataset: KaraKaraWitch/TvTroper-2025
+      bucket: breadth
+      split: train
+      columns: [article]
+      formatter: raw_text
+      num_samples: 40
+    - dataset: AquaV/US-Army-Survival-Sharegpt
+      bucket: breadth
+      split: train
+      columns: [conversations]
+      formatter: sharegpt
+      num_samples: 30
+
+    # ================================================
+    # CODE — 800 here + 800 from agentic_coding_calib_v3.jsonl
+    # ================================================
+
+    # Evol-Instruct code: many languages, explanation + code
+    - dataset: ise-uiuc/Magicoder-Evol-Instruct-110K
+      bucket: code
+      split: train
+      columns: [instruction, response]
+      formatter: prompt_answer
+      num_samples: 300
+
+    # Competitive programming with long R1 reasoning before the code
+    - dataset: nvidia/OpenCodeReasoning
+      bucket: code
+      subset: split_0
+      split: split_0
+      columns: [input, output]
+      formatter: prompt_answer
+      num_samples: 250
+      streaming: true
+
+    - dataset: nvidia/OpenCodeInstruct
+      bucket: code
+      split: train
+      columns: [input, output]
+      formatter: prompt_answer
+      num_samples: 250
+      streaming: true
+
+    # ================================================
+    # AGENTIC TOOL USE — 1,200
+    # tool_calling keeps tools + tool_calls structured, so the GLM
+    # template renders its real <tools>/<tool_call>/<arg_key>/
+    # <|observation|>/<tool_response> tokens. Rows without a single
+    # tool call are dropped by the formatter.
+    # Agent-Ark/Toucan-1.5M was tried and rejected: its messages
+    # embed Kimi's own template tokens (<|im_system|>tool_declare).
+    # ================================================
+
+    # Hermes single-turn function calls (XML in ShareGPT)
+    - dataset: NousResearch/hermes-function-calling-v1
+      bucket: agentic
+      subset: func_calling_singleturn
+      split: train
+      columns: [conversations]
+      formatter: tool_calling
+      num_samples: 200
+
+    # Hermes multi-turn: call -> observation -> answer
+    - dataset: NousResearch/hermes-function-calling-v1
+      bucket: agentic
+      subset: func_calling
+      split: train
+      columns: [conversations]
+      formatter: tool_calling
+      num_samples: 250
+
+    # Tool calls interleaved with <think> reasoning
+    - dataset: interstellarninja/hermes_reasoning_tool_use
+      bucket: agentic
+      split: train
+      columns: [conversations]
+      formatter: tool_calling
+      num_samples: 300
+
+    # Long multi-turn customer-service agents (tau-bench style)
+    - dataset: Salesforce/APIGen-MT-5k
+      bucket: agentic
+      split: train
+      columns: [conversations, tools]
+      formatter: tool_calling
+      num_samples: 250
+      max_seq_length: 8192
+
+    # Repository-level coding agents: OpenHands trajectories.
+    # Text-form actions (no structured tool_calls in the source).
+    - dataset: SWE-Gym/OpenHands-SFT-Trajectories
+      bucket: agentic
+      split: train.success.oss
+      columns: [messages]
+      formatter: chat_completion
+      num_samples: 100
+      max_seq_length: 8192
+
+    # SWE-agent trajectories (role "ai" -> assistant, "text" content)
+    - dataset: nebius/SWE-agent-trajectories
+      bucket: agentic
+      split: train
+      columns: [trajectory]
+      formatter: sharegpt
+      num_samples: 100
+      streaming: true
+      max_seq_length: 8192
