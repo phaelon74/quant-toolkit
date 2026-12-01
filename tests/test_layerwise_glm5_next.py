@@ -86,9 +86,19 @@ def main() -> int:
         # exactly what the materializer has to reproduce.
         ref = Glm5NextForConditionalGeneration.from_pretrained(tmp, dtype=torch.bfloat16, attn_implementation="sdpa").eval()
         lengths = [37, 64, 21]
-        samples_in = [torch.randint(10, 400, (1, n)) for n in lengths]
+        samples_in = [{"input_ids": torch.randint(10, 400, (1, n))} for n in lengths]
+        # One image sample: a 4x4 patch grid merges 2x2 into 4 placeholder
+        # tokens, exercising the vision tower + masked_scatter capture path.
+        tc = cfg
+        img_ids = torch.cat([torch.randint(10, 400, (1, 9)),
+                             torch.tensor([[tc.image_start_token_id] + [tc.image_token_id] * 4 + [tc.image_end_token_id]]),
+                             torch.randint(10, 400, (1, 7))], dim=1)
+        samples_in.append({"input_ids": img_ids,
+                           "pixel_values": torch.randn(16, 3 * 2 * 14 * 14),
+                           "image_grid_thw": torch.tensor([[1, 4, 4]])})
+        lengths.append(img_ids.shape[1])
         with torch.no_grad():
-            want = [ref(input_ids=ids, output_hidden_states=True, use_cache=False).hidden_states for ids in samples_in]
+            want = [ref(**inp, output_hidden_states=True, use_cache=False).hidden_states for inp in samples_in]
 
         with init_empty_weights():
             meta = Glm5NextForConditionalGeneration._from_config(cfg, dtype=torch.bfloat16, attn_implementation="sdpa")
@@ -105,12 +115,12 @@ def main() -> int:
         from safetensors.torch import load_file
 
         def make_samples():
-            return [Sample(idx=i, num_tokens=n, inputs={"input_ids": ids})
-                    for i, (n, ids) in enumerate(zip(lengths, samples_in))]
+            return [Sample(idx=i, num_tokens=n, inputs=dict(inp))
+                    for i, (n, inp) in enumerate(zip(lengths, samples_in))]
 
         layer_types = list(cfg.text_config.layer_types)
         spill = Path(tmp) / "spill"
-        # chunk_tokens=110 -> chunks [s0, s1] (101 tokens) and [s2]: exercises a
+        # chunk_tokens=110 -> chunks [s0, s1] (101 tokens) and [s2, s3]: exercises a
         # multi-sample chunk and a chunk boundary. Spill every 2 layers.
         dump = Path(tmp) / "dump.safetensors"
         opts = LayerwiseOptions(chunk_tokens=110, device="cpu", dump_hidden=str(dump),
@@ -118,7 +128,7 @@ def main() -> int:
         LayerwiseCalibrator(meta, lm.layers, mat, mapper.layer_prefix, layer_types, make_samples(), opts).run()
         got = load_file(str(dump))
 
-        # Resume: the newest spill is chunk 1 (s2) after layer 3. A fresh engine
+        # Resume: the newest spill is chunk 1 (s2, image s3) after layer 3. A fresh engine
         # must restore it and finish layers 4-5 to the same result.
         spills = sorted(p.name for p in spill.glob("chunk*_layer*"))
         print(f"spills left on disk: {spills}")
@@ -129,10 +139,10 @@ def main() -> int:
         resumed = load_file(str(dump2))
 
         failures = 0
-        if sorted(resumed) != ["h2"]:
-            print(f"FAIL: resume should only process sample 2, got {sorted(resumed)}")
+        if sorted(resumed) != ["h2", "h3"]:
+            print(f"FAIL: resume should only process samples 2-3, got {sorted(resumed)}")
             failures += 1
-        elif not torch.equal(resumed["h2"], got["h2"]):
+        elif not all(torch.equal(resumed[k], got[k]) for k in ("h2", "h3")):
             print("FAIL: resumed hidden state differs from the uninterrupted run")
             failures += 1
         else:

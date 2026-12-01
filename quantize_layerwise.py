@@ -160,7 +160,14 @@ def build_samples(datasets, processor, model_forward_params, template_kwargs, ma
                 if row.get("tools"):
                     extra["tools"] = row["tools"]
                     stats["with_tools"] += 1
-                if messages and messages[-1].get("role") == "assistant":
+                last = messages[-1] if messages else {}
+                if last.get("role") == "assistant" and last.get("tool_calls"):
+                    # continue_final_message truncates the render right after the
+                    # final message's *content*, which would drop the trailing
+                    # <tool_call> tokens. Render the whole conversation instead.
+                    text = processor.apply_chat_template(messages, tokenize=False, add_generation_prompt=False, **extra)
+                    stats["ends_with_tool_call"] += 1
+                elif last.get("role") == "assistant":
                     text = processor.apply_chat_template(messages, tokenize=False, add_generation_prompt=False,
                                                          continue_final_message=True, **extra)
                     stats["assistant_continuation"] += 1

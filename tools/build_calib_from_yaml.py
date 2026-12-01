@@ -12,10 +12,21 @@ Usage:
 
 Supported per-dataset keys: dataset, subset, split, columns, formatter,
 num_samples, streaming. Supported formatters: prompt_answer, sharegpt,
-chat_completion, raw_text.
+chat_completion, raw_text, tool_calling.
+
+tool_calling keeps structured tool use so the target chat template renders
+its own tool tokens (for GLM: <tools>, <tool_call>, <arg_key>/<arg_value>,
+<|observation|>, <tool_response>). Rows are written as
+{"messages": [...], "tools": [...]}, with assistant turns carrying
+"tool_calls": [{"type": "function", "function": {"name", "arguments": {dict}}}]
+and tool results as {"role": "tool", "content": "..."}. It understands three
+source layouts: OpenAI-style messages + tools columns, Hermes ShareGPT with
+<tools>/<tool_call>/<tool_response> XML, and APIGen-style ShareGPT with
+function_call/observation turns plus a tools column.
 """
 
 import argparse
+import ast
 import hashlib
 import importlib.util
 import json
@@ -162,15 +173,35 @@ def hub_status() -> list:
     return out
 
 
+def message_chars(m: dict) -> int:
+    n = len(m.get("content") or "")
+    if m.get("tool_calls"):
+        n += len(json.dumps(m["tool_calls"], ensure_ascii=False))
+    return n
+
+
 def truncate_messages(msgs: list, budget: int) -> list:
-    """Trim message contents to a total character budget, keeping the head."""
+    """Trim message contents to a total character budget, keeping the head.
+
+    Structured tool turns are never cut mid-way: a tool call with half its
+    arguments, or a result without its call, would teach the scales a
+    malformed template. Once a structured turn no longer fits, the
+    conversation stops there.
+    """
     out, used = [], 0
     for m in msgs:
         if used >= budget:
             break
+        if m.get("tool_calls") or m.get("role") == "tool":
+            size = message_chars(m)
+            if used + size > budget:
+                break
+            out.append(dict(m))
+            used += size
+            continue
         content = m["content"][: budget - used]
         if content:
-            out.append({"role": m["role"], "content": content})
+            out.append({**m, "content": content})
             used += len(content)
     return out
 
@@ -235,11 +266,179 @@ def fmt_raw_text(example, columns):
     return [{"role": "user", "content": body}]
 
 
+_TOOLS_XML_RE = re.compile(r"<tools>\s*(.*?)\s*</tools>", re.S)
+_TOOL_CALL_XML_RE = re.compile(r"<tool_call>\s*(.*?)\s*</tool_call>", re.S)
+_TOOL_RESP_XML_RE = re.compile(r"<tool_response>\s*(.*?)\s*</tool_response>", re.S)
+
+
+def _maybe_json(value):
+    """Parse JSON, or a Python literal (Hermes system prompts use dict repr)."""
+    if isinstance(value, str):
+        text = value.strip()
+        try:
+            return json.loads(text)
+        except (json.JSONDecodeError, ValueError):
+            pass
+        if text[:1] in "[{":
+            try:
+                return ast.literal_eval(text)
+            except (ValueError, SyntaxError, MemoryError, RecursionError):
+                pass
+        return value
+    return value
+
+
+def _norm_tool(tool) -> dict | None:
+    tool = _maybe_json(tool)
+    if not isinstance(tool, dict):
+        return None
+    if "function" in tool and isinstance(tool["function"], dict):
+        fn = tool["function"]
+    else:
+        fn = tool
+    if not fn.get("name"):
+        return None
+    params = _maybe_json(fn.get("parameters", {"type": "object", "properties": {}}))
+    return {"type": "function", "function": {
+        "name": str(fn["name"]),
+        "description": clean(fn.get("description", "")),
+        "parameters": params if isinstance(params, dict) else {"type": "object", "properties": {}},
+    }}
+
+
+def _norm_tools(raw) -> list:
+    raw = _maybe_json(raw)
+    if isinstance(raw, dict):
+        raw = [raw]
+    if not isinstance(raw, list):
+        return []
+    return [t for t in (_norm_tool(x) for x in raw) if t]
+
+
+def _norm_call(call) -> dict | None:
+    call = _maybe_json(call)
+    if not isinstance(call, dict):
+        return None
+    fn = call.get("function") if isinstance(call.get("function"), dict) else call
+    name = fn.get("name")
+    args = _maybe_json(fn.get("arguments", fn.get("parameters", {})))
+    if not name or not isinstance(args, dict):
+        # The GLM template iterates arguments.items(); a string would crash it.
+        return None
+    return {"type": "function", "function": {"name": str(name), "arguments": args}}
+
+
+def _tool_content(value) -> str:
+    value = _maybe_json(value)
+    if isinstance(value, (dict, list)):
+        return json.dumps(value, ensure_ascii=False)
+    return clean(value)
+
+
+def _from_openai(example) -> tuple[list, list] | None:
+    raw = None
+    for key in ("messages", "conversations", "conversation"):
+        cand = _maybe_json(example.get(key))
+        if isinstance(cand, list) and cand and isinstance(cand[0], dict) and "role" in cand[0]:
+            raw = cand
+            break
+    if raw is None:
+        return None
+    tools = _norm_tools(example.get("tools") or example.get("functions"))
+    msgs = []
+    for turn in raw:
+        role = str(turn.get("role", "")).lower()
+        if role in ("tool", "function", "ipython"):
+            msgs.append({"role": "tool", "content": _tool_content(turn.get("content"))})
+            continue
+        role = _ROLE_MAP.get(role)
+        if role is None:
+            continue
+        content = turn.get("content")
+        if isinstance(content, list):
+            content = " ".join(p.get("text", "") if isinstance(p, dict) else str(p) for p in content)
+        msg = {"role": role, "content": clean(content)}
+        calls = [c for c in (_norm_call(c) for c in (turn.get("tool_calls") or [])) if c]
+        if role == "assistant" and calls:
+            msg["tool_calls"] = calls
+        if msg["content"] or msg.get("tool_calls"):
+            msgs.append(msg)
+    return msgs, tools
+
+
+def _from_sharegpt_tools(example) -> tuple[list, list] | None:
+    raw = None
+    for key in ("conversations", "conversation", "messages"):
+        cand = _maybe_json(example.get(key))
+        if isinstance(cand, list) and cand and isinstance(cand[0], dict) and "from" in cand[0]:
+            raw = cand
+            break
+    if raw is None:
+        return None
+    tools = _norm_tools(example.get("tools"))
+    msgs = []
+    for turn in raw:
+        who = str(turn.get("from", "")).lower()
+        value = turn.get("value", "")
+        if who == "system":
+            found = _TOOLS_XML_RE.search(value or "")
+            if found and not tools:
+                body = found.group(1).strip()
+                parsed = _maybe_json(body)
+                if not isinstance(parsed, list):
+                    # Hermes sometimes lists one JSON object per line.
+                    parsed = [_maybe_json(line) for line in body.splitlines() if line.strip()]
+                tools = _norm_tools(parsed)
+            text = clean(_TOOLS_XML_RE.sub("", value or ""))
+            # Drop Hermes' own tool-format instructions: the target template
+            # writes its own, and two competing formats are off-distribution.
+            if text and "<tool_call>" not in text:
+                msgs.append({"role": "system", "content": text})
+        elif who in ("tool", "observation", "function_response", "ipython"):
+            hits = _TOOL_RESP_XML_RE.findall(value or "")
+            for body in (hits or [value]):
+                msgs.append({"role": "tool", "content": _tool_content(body)})
+        elif who == "function_call":
+            calls = [c for c in (_norm_call(x) for x in (_maybe_json(value) if isinstance(_maybe_json(value), list) else [value])) if c]
+            if calls:
+                msgs.append({"role": "assistant", "content": "", "tool_calls": calls})
+        else:
+            role = _ROLE_MAP.get(who)
+            if role is None:
+                continue
+            calls = []
+            if role == "assistant":
+                calls = [c for c in (_norm_call(b) for b in _TOOL_CALL_XML_RE.findall(value or "")) if c]
+                value = _TOOL_CALL_XML_RE.sub("", value or "")
+            msg = {"role": role, "content": clean(value)}
+            if calls:
+                msg["tool_calls"] = calls
+            if msg["content"] or calls:
+                msgs.append(msg)
+    return msgs, tools
+
+
+def fmt_tool_calling(example, columns):
+    del columns  # layout is detected from the row itself
+    got = _from_openai(example) or _from_sharegpt_tools(example)
+    if not got:
+        return None
+    msgs, tools = got
+    # A tool row without tools or without a single call is just chat; the
+    # point of this bucket is the tool-call token path.
+    if not tools or not any(m.get("tool_calls") for m in msgs):
+        return None
+    if not any(m["role"] == "user" for m in msgs):
+        return None
+    return {"messages": msgs, "tools": tools}
+
+
 FORMATTERS = {
     "prompt_answer": fmt_prompt_answer,
     "sharegpt": fmt_sharegpt,
     "chat_completion": fmt_chat_completion,
     "raw_text": fmt_raw_text,
+    "tool_calling": fmt_tool_calling,
 }
 
 
@@ -283,9 +482,12 @@ def collect(entry, seed, default_len):
             msgs = formatter(example, columns)
         except Exception:
             continue
+        tools = None
+        if isinstance(msgs, dict):
+            msgs, tools = msgs["messages"], msgs.get("tools")
         if not msgs or not any(m["role"] == "user" for m in msgs):
             continue
-        picked.append({"messages": msgs, "_len": group_len, "_bucket": bucket})
+        picked.append({"messages": msgs, "tools": tools, "_len": group_len, "_bucket": bucket})
         if len(picked) >= want:
             break
 
@@ -305,7 +507,7 @@ def fingerprint(msgs):
     hash of a freshly drawn row would never match its own earlier copy. The
     head survives both transforms.
     """
-    body = "\x00".join(m["content"].strip() for m in msgs)
+    body = "\x00".join((m.get("content") or "").strip() for m in msgs)
     return hashlib.sha1(body[:FINGERPRINT_CHARS].encode("utf-8")).hexdigest()
 
 
@@ -352,14 +554,14 @@ def main():
         msgs = sample["messages"]
         if args.think_tag:
             for m in msgs:
-                if m["role"] == "assistant":
+                if m["role"] == "assistant" and m.get("content"):
                     m["content"] = normalize_think(m["content"], args.think_tag)
 
         if excluded and fingerprint(msgs) in excluded:
             dropped_dup += 1
             continue
 
-        total = sum(len(m["content"]) for m in msgs)
+        total = sum(message_chars(m) for m in msgs)
         if total < args.min_chars:
             dropped_short += 1
             continue
@@ -374,8 +576,13 @@ def main():
             if not any(m["role"] == "user" and m["content"] for m in msgs):
                 dropped_short += 1
                 continue
+            if sample.get("tools") and not any(m.get("tool_calls") for m in msgs):
+                dropped_short += 1
+                continue
 
         row = {"messages": msgs}
+        if sample.get("tools"):
+            row["tools"] = sample["tools"]
         if args.keep_bucket:
             row["bucket"] = sample["_bucket"]
         groups.setdefault(sample["_len"], []).append(row)

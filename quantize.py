@@ -422,6 +422,16 @@ def _apply_text_chat_template(messages, tools=None):
     if tools:
         text_chat_template_counts["with_tools"] += 1
     final_role = messages[-1].get("role") if messages else None
+    if final_role == "assistant" and messages[-1].get("tool_calls"):
+        # continue_final_message would cut the render after the final message's
+        # content and drop its trailing <tool_call> tokens.
+        text_chat_template_counts["ends_with_tool_call"] += 1
+        return tokenizer.apply_chat_template(
+            messages,
+            tokenize=False,
+            add_generation_prompt=False,
+            **extra,
+        )
     if final_role == "assistant":
         text_chat_template_counts["assistant_continuation"] += 1
         return tokenizer.apply_chat_template(
