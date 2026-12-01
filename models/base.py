@@ -18,11 +18,8 @@ class ModelQuantConfig:
     streaming: bool = False
     extra_quant_overrides: dict = field(default_factory=dict)
     extra_mtp_prefixes: list = field(default_factory=list)
-<<<<<<< HEAD
-=======
     preserve_remote_code: bool = False
     processor_trust_remote_code: bool | None = None
->>>>>>> d86dc56a6635358502611b3e59004c28bc5724a1
     # Name of the mtq preset to start from, e.g. "NVFP4_OMLP_ONLY_CFG".
     base_quant_cfg: str = "NVFP4_DEFAULT_CFG"
 

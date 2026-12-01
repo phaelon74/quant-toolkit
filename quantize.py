@@ -1005,8 +1005,6 @@ def forward_loop(m):
 # Quantize.
 # ---------------------------------------------------------------------------
 
-<<<<<<< HEAD
-=======
 def _base_quantizer_attrs(base_qcfg, pattern):
     """Return the preset's attrs for ``pattern`` from either quant_cfg layout."""
     quant_cfg = base_qcfg["quant_cfg"]
@@ -1042,7 +1040,6 @@ def expand_enable_overrides(base_qcfg, overrides):
     return expanded
 
 
->>>>>>> d86dc56a6635358502611b3e59004c28bc5724a1
 def apply_quant_overrides(qcfg, overrides):
     """Apply ``{pattern: attrs}`` overrides to either quant_cfg layout.
 
@@ -1066,14 +1063,9 @@ def apply_quant_overrides(qcfg, overrides):
         quant_cfg.append(entry)
 
 
-<<<<<<< HEAD
-qcfg = copy.deepcopy(cfg.get_base_quant_cfg())
-apply_quant_overrides(qcfg, cfg.get_all_quant_overrides())
-=======
 base_qcfg = copy.deepcopy(cfg.get_base_quant_cfg())
 qcfg = copy.deepcopy(base_qcfg)
 apply_quant_overrides(qcfg, expand_enable_overrides(base_qcfg, cfg.get_all_quant_overrides()))
->>>>>>> d86dc56a6635358502611b3e59004c28bc5724a1
 
 if args.calib_method == "quantile":
     qcfg["algorithm"] = "quantile"
