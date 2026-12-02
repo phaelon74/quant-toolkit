@@ -24,9 +24,9 @@ calibration_set:
   #      return 501 and AI-MO/NuminaMath-CoT 404 from the datasets-server
   #      metadata API, but all three are plain, ungated JSONL/parquet repos
   #      that load_dataset reads normally.)
-  #   python tools/build_calib_from_yaml.py \
-  #       --yaml data/glm_steam_320b_calib.yaml \
-  #       --output data/text/glm_steam_320b_calib.jsonl --think-tag think
+  #   scripts/build_glm_steam_calib.sh (runs the builder with --top-up
+  #   --require-fill 0.97, then renders every sample through the real
+  #   template; see GLM-Steam-320B.md)
   #
   # Not in this file (added directly in configs/calib_glm_steam_320b.toml):
   #   * 800 samples of data/text/agentic_coding_calib_v3.jsonl (code bucket)

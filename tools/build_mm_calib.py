@@ -31,10 +31,13 @@ import argparse
 import json
 import os
 import random
+import sys
+import time
 import zipfile
 from io import BytesIO
 
 import requests
+from PIL import Image
 
 COCO_ANNOTATIONS_URL = (
     "http://images.cocodataset.org/annotations/annotations_trainval2017.zip"
@@ -132,7 +135,7 @@ def hf_source_records(spec, image_dir, seed):
         raise SystemExit(f"--hf-source needs DATASET:SPLIT:IMAGE_COL:QUESTION_COL:ANSWER_COL:COUNT, got {spec!r}")
     name, split, image_col, q_col, a_col, count = parts
     count = int(count)
-    ds = load_dataset(name, split=split).shuffle(seed=seed)
+    ds = _retry(lambda: load_dataset(name, split=split), f"load {name}").shuffle(seed=seed)
     sub = os.path.join(image_dir, name.replace("/", "__"))
     os.makedirs(sub, exist_ok=True)
     records = []
@@ -160,17 +163,34 @@ def hf_source_records(spec, image_dir, seed):
     return records
 
 
+def _retry(fn, what, attempts=3):
+    for attempt in range(1, attempts + 1):
+        try:
+            return fn()
+        except Exception as e:
+            if attempt == attempts:
+                raise
+            print(f"  {what}: {e}; retry {attempt + 1}/{attempts} in {10 * attempt}s")
+            time.sleep(10 * attempt)
+
+
 def download_image(file_name, output_dir):
     out_path = os.path.join(output_dir, file_name)
     if os.path.exists(out_path):
         return out_path
 
-    url = COCO_IMAGE_URL.format(file_name=file_name)
-    resp = requests.get(url, timeout=30)
-    resp.raise_for_status()
+    def fetch():
+        resp = requests.get(COCO_IMAGE_URL.format(file_name=file_name), timeout=30)
+        resp.raise_for_status()
+        return resp.content
 
-    with open(out_path, "wb") as f:
-        f.write(resp.content)
+    data = _retry(fetch, file_name)
+    # Write then rename, so an interrupted download never leaves a truncated
+    # JPEG that a rerun would take as already present.
+    with open(out_path + ".part", "wb") as f:
+        f.write(data)
+    Image.open(out_path + ".part").verify()
+    os.replace(out_path + ".part", out_path)
     return out_path
 
 
@@ -190,6 +210,9 @@ def main():
                         help="Add a COCO caption as the assistant answer for descriptive prompts.")
     parser.add_argument("--hf-source", action="append", default=[],
                         help="DATASET:SPLIT:IMAGE_COL:QUESTION_COL:ANSWER_COL:COUNT. Repeatable.")
+    parser.add_argument("--require-fill", type=float, default=None,
+                        help="Exit with status 2 if fewer than this fraction of the requested "
+                             "samples (COCO --count plus every --hf-source COUNT) were written.")
     args = parser.parse_args()
 
     cache_dir = args.cache_dir or args.image_dir
@@ -200,14 +223,21 @@ def main():
     captions = load_captions(cache_dir) if args.with_captions else {}
 
     rng = random.Random(args.seed)
-    selected = rng.sample(images, min(args.count, len(images)))
+    # Draw a shuffled order of the whole pool and walk it until --count images
+    # are in: an image that fails to download is replaced by the next one
+    # instead of shrinking the set.
+    order = rng.sample(images, len(images))
+    target = min(args.count, len(images))
 
-    print(f"Downloading {len(selected)} images to {args.image_dir}...")
+    print(f"Downloading {target} images to {args.image_dir}...")
     records = []
-    for i, img in enumerate(selected):
+    failed = 0
+    for img in order:
+        if len(records) >= target:
+            break
         try:
             img_path = download_image(img["file_name"], args.image_dir)
-            prompt_idx = i % len(PROMPTS)
+            prompt_idx = len(records) % len(PROMPTS)
             prompt = PROMPTS[prompt_idx]
             record = {
                 "messages": [{
@@ -222,10 +252,12 @@ def main():
             if img_caps and prompt_idx in _CAPTION_PROMPTS:
                 record["messages"].append({"role": "assistant", "content": rng.choice(img_caps)})
             records.append(record)
-            if (i + 1) % 20 == 0:
-                print(f"  {i + 1}/{len(selected)} images downloaded")
+            if len(records) % 50 == 0:
+                print(f"  {len(records)}/{target} images")
         except Exception as e:
-            print(f"  Skipping {img['file_name']}: {e}")
+            failed += 1
+            print(f"  Replacing {img['file_name']}: {e}")
+    print(f"  COCO: {len(records)}/{target} ({failed} replaced)")
 
     for spec in args.hf_source:
         records.extend(hf_source_records(spec, args.image_dir, args.seed))
@@ -237,6 +269,11 @@ def main():
             f.write(json.dumps(r) + "\n")
 
     print(f"Wrote {len(records)} samples to {args.output}")
+
+    wanted = args.count + sum(int(spec.split(":")[-1]) for spec in args.hf_source)
+    if args.require_fill is not None and len(records) < args.require_fill * wanted:
+        print(f"FAIL: {len(records)}/{wanted} samples, below {args.require_fill:.0%}")
+        sys.exit(2)
 
 
 if __name__ == "__main__":

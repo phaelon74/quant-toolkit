@@ -33,6 +33,8 @@ import json
 import os
 import random
 import re
+import sys
+import time
 
 import yaml
 from datasets import load_dataset
@@ -62,6 +64,23 @@ ap.add_argument("--exclude", nargs="*", default=[],
                      "Use when building a held-out eval set: a different --seed "
                      "reshuffles but can still draw the same rows, so only an "
                      "explicit exclusion makes the split actually disjoint.")
+ap.add_argument("--retries", type=int, default=3,
+                help="Attempts per source. A load or mid-stream failure (network, "
+                     "rate limit) restarts that source after a backoff instead of "
+                     "silently skipping it.")
+ap.add_argument("--top-up", action="store_true",
+                help="When a bucket ends short (a source failed, ran dry or lost "
+                     "samples to filtering), draw the deficit from the same "
+                     "bucket's sources that met their quota, so the bucket mix "
+                     "holds. Top-up rows extend each donor's own deterministic "
+                     "draw, so reruns reproduce the same set.")
+ap.add_argument("--require-fill", type=float, default=None,
+                help="Exit with status 2 if any bucket keeps fewer than this "
+                     "fraction of its planned samples (e.g. 0.97). The files and "
+                     "report are still written so the shortfall can be inspected.")
+ap.add_argument("--report", default=None,
+                help="Write a JSON report: per source (raw/kept/planned) and per "
+                     "bucket, plus the output files and their line counts.")
 args = ap.parse_args()
 
 
@@ -446,53 +465,73 @@ FORMATTERS = {
 # Collection.
 # ---------------------------------------------------------------------------
 
-def collect(entry, seed, default_len):
+def source_label(entry):
+    subset = entry.get("subset")
+    return entry["dataset"] + (f"[{subset}]" if subset else "") + f"/{entry.get('split', 'train')}"
+
+
+def collect(entry, seed, default_len, want=None, quiet=False):
+    """Draw up to ``want`` raw rows from one source, deterministically.
+
+    The draw is a seeded shuffle, so asking again for more returns the same
+    rows first: top-up takes the tail of a larger draw.
+    """
     name = entry["dataset"]
     group_len = int(entry.get("max_seq_length", default_len))
     bucket = entry.get("bucket", "unlabelled")
     split = entry.get("split", "train")
     subset = entry.get("subset")
     columns = entry.get("columns") or []
-    want = int(entry.get("num_samples", 0))
+    want = int(entry.get("num_samples", 0)) if want is None else want
     formatter = FORMATTERS.get(entry.get("formatter", "sharegpt"))
+    label = source_label(entry)
 
     if want <= 0 or formatter is None:
+        if formatter is None:
+            print(f"  !! skip {label}: unknown formatter {entry.get('formatter')!r}")
         return []
 
-    label = f"{name}" + (f"[{subset}]" if subset else "") + f"/{split}"
-    try:
-        ds = load_dataset(name, subset, split=split,
-                          streaming=bool(entry.get("streaming", False)))
-        if entry.get("streaming", False):
-            ds = ds.shuffle(seed=seed, buffer_size=10000)
-        else:
-            ds = ds.shuffle(seed=seed)
-    except Exception as exc:
-        print(f"  !! skip {label}: {exc}")
-        return []
-
-    picked = []
-    seen = 0
-    for example in ds:
-        seen += 1
-        # Give up on a stubborn source rather than scanning a whole shard.
-        if seen > max(20000, want * 50):
-            break
+    streaming = bool(entry.get("streaming", False))
+    for attempt in range(1, args.retries + 1):
+        picked = []
         try:
-            msgs = formatter(example, columns)
-        except Exception:
-            continue
-        tools = None
-        if isinstance(msgs, dict):
-            msgs, tools = msgs["messages"], msgs.get("tools")
-        if not msgs or not any(m["role"] == "user" for m in msgs):
-            continue
-        picked.append({"messages": msgs, "tools": tools, "_len": group_len, "_bucket": bucket})
-        if len(picked) >= want:
+            ds = load_dataset(name, subset, split=split, streaming=streaming)
+            if streaming:
+                ds = ds.shuffle(seed=seed, buffer_size=10000)
+            else:
+                ds = ds.shuffle(seed=seed)
+            seen = 0
+            for example in ds:
+                seen += 1
+                # Give up on a stubborn source rather than scanning a whole shard.
+                if seen > max(20000, want * 50):
+                    break
+                try:
+                    msgs = formatter(example, columns)
+                except Exception:
+                    continue
+                tools = None
+                if isinstance(msgs, dict):
+                    msgs, tools = msgs["messages"], msgs.get("tools")
+                if not msgs or not any(m["role"] == "user" for m in msgs):
+                    continue
+                picked.append({"messages": msgs, "tools": tools, "_len": group_len,
+                               "_bucket": bucket, "_source": label})
+                if len(picked) >= want:
+                    break
             break
+        except Exception as exc:
+            if attempt < args.retries:
+                wait = 30 * attempt
+                print(f"  !! {label}: {type(exc).__name__}: {exc}; retry {attempt + 1}/{args.retries} in {wait}s")
+                time.sleep(wait)
+            else:
+                print(f"  !! skip {label} after {args.retries} attempts: {exc}")
+                return []
 
-    short = "" if len(picked) >= want else "   << SHORT"
-    print(f"  {label}: {len(picked)}/{want} @ {group_len}{short}")
+    if not quiet:
+        short = "" if len(picked) >= want else "   << SHORT"
+        print(f"  {label}: {len(picked)}/{want} @ {group_len}{short}")
     return picked
 
 
@@ -523,6 +562,51 @@ def load_excluded(paths):
     return seen
 
 
+class Filter:
+    """Per-sample cleaning shared by the first draw and top-ups."""
+
+    def __init__(self, excluded):
+        self.excluded = excluded
+        self.truncated = self.dropped_short = self.dropped_dup = 0
+
+    def __call__(self, sample):
+        msgs = sample["messages"]
+        if args.think_tag:
+            for m in msgs:
+                if m["role"] == "assistant" and m.get("content"):
+                    m["content"] = normalize_think(m["content"], args.think_tag)
+
+        if self.excluded and fingerprint(msgs) in self.excluded:
+            self.dropped_dup += 1
+            return None
+
+        total = sum(message_chars(m) for m in msgs)
+        if total < args.min_chars:
+            self.dropped_short += 1
+            return None
+
+        # Over budget is truncated, never dropped. The tokenizer cuts at max_len
+        # anyway, and dropping would discard precisely the book- and
+        # script-length samples the long-form sources exist to provide.
+        budget = sample["_len"] * args.chars_per_token
+        if total > budget:
+            msgs = truncate_messages(msgs, budget)
+            self.truncated += 1
+            if not any(m["role"] == "user" and m["content"] for m in msgs):
+                self.dropped_short += 1
+                return None
+            if sample.get("tools") and not any(m.get("tool_calls") for m in msgs):
+                self.dropped_short += 1
+                return None
+
+        row = {"messages": msgs}
+        if sample.get("tools"):
+            row["tools"] = sample["tools"]
+        if args.keep_bucket:
+            row["bucket"] = sample["_bucket"]
+        return row
+
+
 def main():
     with open(args.yaml, encoding="utf-8") as f:
         spec = yaml.safe_load(f)["calibration_set"]
@@ -530,8 +614,8 @@ def main():
     seed = args.seed if args.seed is not None else spec.get("seed", 42)
     random.seed(seed)
 
-    entries = spec.get("datasets", [])
-    planned = sum(int(e.get("num_samples", 0)) for e in entries)
+    entries = [e for e in spec.get("datasets", []) if int(e.get("num_samples", 0)) > 0]
+    planned = sum(int(e["num_samples"]) for e in entries)
     default_len = int(spec.get("max_seq_length", 4096))
     print(f"Spec: {args.yaml}")
     print(f"  {len(entries)} sources, {planned} samples planned, seed={seed}")
@@ -540,76 +624,133 @@ def main():
         print(f"  {note}")
     print()
 
-    samples = []
-    for entry in entries:
-        samples.extend(collect(entry, seed, default_len))
-
-    if spec.get("shuffle", True):
-        random.shuffle(samples)
-
     excluded = load_excluded(args.exclude) if args.exclude else set()
+    keep = Filter(excluded)
 
-    groups, buckets, truncated, dropped_short, dropped_dup = {}, {}, 0, 0, 0
-    for sample in samples:
-        msgs = sample["messages"]
-        if args.think_tag:
-            for m in msgs:
-                if m["role"] == "assistant" and m.get("content"):
-                    m["content"] = normalize_think(m["content"], args.think_tag)
+    # Per source: raw rows drawn (for extending the draw) and rows kept.
+    raw_count, kept = [], []
+    for entry in entries:
+        raw = collect(entry, seed, default_len)
+        raw_count.append(len(raw))
+        kept.append([(r, entry) for r in (keep(x) for x in raw) if r is not None])
 
-        if excluded and fingerprint(msgs) in excluded:
-            dropped_dup += 1
-            continue
+    def bucket_of(i):
+        return entries[i].get("bucket", "unlabelled")
 
-        total = sum(message_chars(m) for m in msgs)
-        if total < args.min_chars:
-            dropped_short += 1
-            continue
+    bucket_plan = {}
+    for i, e in enumerate(entries):
+        bucket_plan[bucket_of(i)] = bucket_plan.get(bucket_of(i), 0) + int(e["num_samples"])
 
-        # Over budget is truncated, never dropped. The tokenizer cuts at max_len
-        # anyway, and dropping would discard precisely the book- and
-        # script-length samples the long-form sources exist to provide.
-        budget = sample["_len"] * args.chars_per_token
-        if total > budget:
-            msgs = truncate_messages(msgs, budget)
-            truncated += 1
-            if not any(m["role"] == "user" and m["content"] for m in msgs):
-                dropped_short += 1
-                continue
-            if sample.get("tools") and not any(m.get("tool_calls") for m in msgs):
-                dropped_short += 1
-                continue
+    topped = [0] * len(entries)
+    if args.top_up:
+        for rnd in range(1, 4):
+            deficits = {}
+            for b, plan in bucket_plan.items():
+                have = sum(len(kept[i]) for i in range(len(entries)) if bucket_of(i) == b)
+                if have < plan:
+                    deficits[b] = plan - have
+            if not deficits:
+                break
+            print(f"\nTop-up round {rnd}: " + ", ".join(f"{b} -{d}" for b, d in deficits.items()))
+            for b, deficit in deficits.items():
+                # Donors: sources of this bucket that delivered their whole draw
+                # (so they likely have more). Each gives in proportion to its plan.
+                donors = [i for i in range(len(entries))
+                          if bucket_of(i) == b and raw_count[i] >= int(entries[i]["num_samples"]) + topped[i]]
+                if not donors:
+                    print(f"  {b}: no source with spare rows; stays short by {deficit}")
+                    continue
+                weight = sum(int(entries[i]["num_samples"]) for i in donors)
+                for i in donors:
+                    # 10% over the proportional share covers rows the filter drops.
+                    extra = -(-deficit * int(entries[i]["num_samples"]) * 11 // (weight * 10))
+                    more = collect(entries[i], seed, default_len, want=raw_count[i] + extra, quiet=True)
+                    tail = more[raw_count[i]:]
+                    raw_count[i] = len(more)
+                    topped[i] += extra
+                    have = {fingerprint(r["messages"]) for r, _ in kept[i]}
+                    added = 0
+                    for x in tail:
+                        r = keep(x)
+                        if r is not None and fingerprint(r["messages"]) not in have:
+                            kept[i].append((r, entries[i]))
+                            added += 1
+                    print(f"  {b}: +{added} from {source_label(entries[i])}")
+            # Trim overshoot back to plan, newest top-up rows first.
+            for b, plan in bucket_plan.items():
+                idx = [i for i in range(len(entries)) if bucket_of(i) == b]
+                over = sum(len(kept[i]) for i in idx) - plan
+                for i in sorted(idx, key=lambda j: -topped[j]):
+                    if over <= 0:
+                        break
+                    spare = max(0, len(kept[i]) - int(entries[i]["num_samples"]))
+                    cut = min(spare, over)
+                    if cut:
+                        del kept[i][len(kept[i]) - cut:]
+                        over -= cut
 
-        row = {"messages": msgs}
-        if sample.get("tools"):
-            row["tools"] = sample["tools"]
-        if args.keep_bucket:
-            row["bucket"] = sample["_bucket"]
-        groups.setdefault(sample["_len"], []).append(row)
-        buckets[sample["_bucket"]] = buckets.get(sample["_bucket"], 0) + 1
+    rows = [(r, e) for per in kept for r, e in per]
+    if spec.get("shuffle", True):
+        random.shuffle(rows)
 
-    kept = sum(len(v) for v in groups.values())
-    print(f"\nCollected {len(samples)}/{planned}; kept {kept} "
-          f"({truncated} truncated to budget, {dropped_short} dropped as too short"
-          f"{f', {dropped_dup} dropped as excluded' if args.exclude else ''}).")
+    groups, buckets = {}, {}
+    for row, entry in rows:
+        group_len = int(entry.get("max_seq_length", default_len))
+        groups.setdefault(group_len, []).append(row)
+        b = entry.get("bucket", "unlabelled")
+        buckets[b] = buckets.get(b, 0) + 1
 
-    if buckets:
-        print("\nBucket mix:")
-        for name, count in sorted(buckets.items(), key=lambda kv: -kv[1]):
-            print(f"  {name:<20} {count:>6}  {100 * count / kept:5.1f}%")
+    total_kept = len(rows)
+    print(f"\nKept {total_kept}/{planned} ({keep.truncated} truncated to budget, "
+          f"{keep.dropped_short} dropped as too short"
+          f"{f', {keep.dropped_dup} dropped as excluded' if args.exclude else ''}).")
+
+    print("\nBucket mix (kept / planned):")
+    short_buckets = []
+    for b, plan in sorted(bucket_plan.items(), key=lambda kv: -kv[1]):
+        have = buckets.get(b, 0)
+        fill = have / plan if plan else 1.0
+        flag = ""
+        if args.require_fill is not None and fill < args.require_fill:
+            flag = "   << BELOW --require-fill"
+            short_buckets.append(b)
+        print(f"  {b:<20} {have:>6} / {plan:<6} {100 * have / max(total_kept, 1):5.1f}% of set{flag}")
 
     # One file per max_seq_length: quantize.py sets max_len per [[dataset]].
     stem = re.sub(r"\.jsonl$", "", args.output)
+    os.makedirs(os.path.dirname(os.path.abspath(stem)), exist_ok=True)
+    files = {}
     print("\nPaste into the calibration TOML:\n")
     for group_len in sorted(groups):
         path = f"{stem}_{group_len}.jsonl"
         with open(path, "w", encoding="utf-8") as f:
             for sample in groups[group_len]:
                 f.write(json.dumps(sample, ensure_ascii=False) + "\n")
+        files[path] = {"max_len": group_len, "rows": len(groups[group_len])}
         print(f"  # {len(groups[group_len])} samples")
         print(f"  [[dataset]]")
         print(f'  path = "{path.split("data/", 1)[-1]}"')
         print(f"  max_len = {group_len}\n")
+
+    if args.report:
+        report = {
+            "yaml": args.yaml, "seed": seed, "planned": planned, "kept": total_kept,
+            "truncated": keep.truncated, "dropped_short": keep.dropped_short,
+            "dropped_excluded": keep.dropped_dup,
+            "buckets": {b: {"planned": p, "kept": buckets.get(b, 0)} for b, p in bucket_plan.items()},
+            "sources": [{"source": source_label(e), "bucket": e.get("bucket", "unlabelled"),
+                         "planned": int(e["num_samples"]), "kept": len(kept[i]),
+                         "topped_up_draw": topped[i]} for i, e in enumerate(entries)],
+            "files": files,
+        }
+        with open(args.report, "w", encoding="utf-8") as f:
+            json.dump(report, f, indent=2)
+        print(f"Report: {args.report}")
+
+    if short_buckets:
+        print(f"\nFAIL: bucket(s) below {args.require_fill:.0%} of plan: {', '.join(short_buckets)}. "
+              "See the SHORT / skip lines above; fix the source or lower the plan.")
+        sys.exit(2)
 
 
 if __name__ == "__main__":

@@ -119,6 +119,7 @@ argument-tag syntax. `Agent-Ark/Toucan-1.5M` was rejected because its rows embed
 
 ```bash
 uv pip install -e ".[glm53]"     # transformers>=5.16, flash-linear-attention, datasets, pyyaml
+hf auth login                    # some calibration sources are gated
 python tools/check_modelopt.py   # ModelOpt 0.46.0 + the installed transformers
 python tests/test_layerwise_glm5_next.py          # CPU, seconds
 python tests/test_layerwise_glm5_next_quant.py    # CPU, needs ModelOpt
@@ -128,18 +129,41 @@ python tests/test_build_glm5_next_mixed.py        # CPU: Hyperflare layout, CSF,
 `quantize_layerwise.py` refuses to run without `fla.ops.kda`. Without it, transformers runs KDA through a Python-loop
 reference implementation.
 
+## Build the calibration set (separately, first)
+
+```bash
+scripts/build_glm_steam_calib.sh 2>&1 | tee glm_steam_calib.log
+```
+
+The set is built, checked and frozen on its own, before any GPU work. The quant script only verifies it and never
+rebuilds it. Output goes to `$CALIB` (default `/media/fmodels2/working/glm-steam-calib`): the JSONLs, images, `calib.toml`,
+the processor files, reports, `SHA256SUMS` and `READY`. Hub caches go to `/media/fmodels2/hf-cache`.
+
+It guards against a short set:
+- Each Hub source is retried 3 times (30 s, 60 s backoff) on a load or mid-stream failure, instead of being skipped.
+- `--top-up`: a bucket that ends short is refilled from its other sources that met their quota, extending their own
+  seeded draw, so reruns reproduce the same set.
+- Failed COCO downloads are replaced by the next image; downloads are written atomically and verified.
+- Every sample is rendered and tokenized through the fine-tune's real chat template and processor (CPU,
+  `quantize_layerwise.py --samples-only`).
+- The script fails, and writes no `READY`, if any bucket keeps under `FILL` (97%) of its plan, the vision set is under
+  99%, or any file has under 97% usable rows (e.g. images too long for `max_len`).
+
+To rebuild one part, delete `$CALIB/text`, `$CALIB/multimodal` or `$CALIB/processor` and rerun. `READY` is cleared
+automatically. Image paths in the vision JSONL are absolute, so don't move `$CALIB` after building.
+
 ## Run
 
 ```bash
-NVME=/path/to/3tb-nvme FINAL=/media/fmodels2/.../nvfp4-csf scripts/quantize_glm_steam_320b.sh 2>&1 | tee glm_steam.log
+SMOKE=64 scripts/quantize_glm_steam_320b.sh 2>&1 | tee glm_steam_smoke.log   # first: 64 samples, dry-run export
+scripts/quantize_glm_steam_320b.sh 2>&1 | tee glm_steam.log                  # then the full run
 ```
 
 | Stage | What | Output |
 |---|---|---|
-| A | `hf download` fine-tune + base non-weight files; `tools/fetch_hf_headers.py` for NVIDIA's metadata (headers, config, template; ~40 MB, no weights) | `$SRC_FP8`, `$BASE_META`, `glm53-ref/nvidia/` |
-| B | `tools/dequantize_fp8.py` (block-128 FP8 → BF16), `tools/check_dequant.py` | `$BF16` (~640 GB) |
-| C | `build_calib_from_yaml.py`, `build_mm_calib.py` | calibration JSONLs |
-| D/E | `quantize_layerwise.py` on `cuda:0` | `$AMAX_DIR/glm_steam_320b_input_amax.safetensors` |
+| A | Checks the FP8 source on `/media/fmodels` (every shard in its index), the frozen calibration set (`READY`, `SHA256SUMS`, same chat template), base non-weight files, NVIDIA's metadata via `tools/fetch_hf_headers.py` (~40 MB, no weights) | `$BASE_META`, `$REF_NV` |
+| B | Free-space check (1.6 TB), `tools/dequantize_fp8.py` (block-128 FP8 → BF16), `tools/check_dequant.py` | `$BF16` (~640 GB) |
+| D/E | `quantize_layerwise.py` on `cuda:0`, reading `$CALIB/calib.toml` | `$AMAX_DIR/glm_steam_320b_input_amax.safetensors` |
 | F | `build_glm5_next_mixed_checkpoint.py`, three steps below, then `tools/check_hyperflare_glm53.py` on the result | `$WORK` → `$FINAL` (~166 GiB) |
 
 Stage F runs three steps:
@@ -147,13 +171,15 @@ Stage F runs three steps:
 2. A dry run of our layout with `--write-plan`, preflighted.
 3. The build.
 
-The builder checks that every copied FP8 module dequantizes to exactly the BF16 tensor calibration ran on. Keep
-`$SRC_FP8` until Stage F is done.
+The builder checks that every copied FP8 module dequantizes to exactly the BF16 tensor calibration ran on. The FP8
+source stays on `/media/fmodels` and is only read.
 
-Peak disk on the NVMe is ~1.9 TB: 328 GB FP8, 640 GB BF16, ~178 GB output, and up to 2 × `CHUNK_GIB` of spill.
+Everything written goes to `/media/fmodels2`. Peak use is ~1.55 TB: 640 GB BF16, ~178 GB output, and up to 2 ×
+`CHUNK_GIB` of spill.
 
-**Do a smoke run first.** Run Stage D by hand with `--limit-samples 64 --spill-dir /tmp/x`. That checks kernels, memory
-and tok/s, and the per-layer log line prints an ETA.
+**`SMOKE=64`** runs Stages A–B for real (the dequant is reused by the full run), calibrates on the first 64 samples
+into separate `smoke64_*` files and its own spill directory, runs both Stage F dry runs, and stops. It checks kernels,
+memory and tok/s, and the per-layer log line prints an ETA for the full run.
 
 Things to watch in the log:
 - `enabled quantizers: 36288 routed-expert input quantizers (layers 3-44)`. Anything else aborts the run.

@@ -64,7 +64,7 @@ def parse_args():
     ap.add_argument("--model-dir", required=True, help="Dequantized BF16 checkpoint directory.")
     ap.add_argument("--calib-config", required=True, help="TOML with [[dataset]] entries (path, max_len, limit, multimodal).")
     ap.add_argument("--data-dir", default="data")
-    ap.add_argument("--save-amax", required=True, help="Output: post-processed routed-expert input amaxes.")
+    ap.add_argument("--save-amax", help="Output: post-processed routed-expert input amaxes (required unless --samples-only).")
     ap.add_argument("--amax-checkpoint", default=None, help="Live calibrator state, rewritten after every layer.")
     ap.add_argument("--chunk-gib", type=float, default=360.0,
                     help="Host RAM for hidden states per chunk. GLM-5.3 uses 32 KiB/token, so 360 GiB ~ 11.8M tokens.")
@@ -81,10 +81,23 @@ def parse_args():
     ap.add_argument("--limit-samples", type=int, default=None, help="Use only the first N samples (smoke tests).")
     ap.add_argument("--max-layers", type=int, default=None, help="Stop after N layers (equivalence tests).")
     ap.add_argument("--dump-hidden", default=None, help="Save every sample's final hidden state (equivalence tests, small runs).")
+    ap.add_argument("--samples-only", action="store_true",
+                    help="Render and tokenize every calibration sample (CPU, no weights, no GPU), "
+                         "print per-file counts and exit. Validates a prebuilt calibration set.")
+    ap.add_argument("--processor-dir", default=None,
+                    help="Tokenizer/processor/chat-template directory (default: --model-dir).")
+    ap.add_argument("--samples-report", default=None,
+                    help="Write per-file sample/token counts as JSON.")
+    ap.add_argument("--min-used-fraction", type=float, default=None,
+                    help="Fail if any [[dataset]] yields fewer than this fraction of its rows "
+                         "(after its limit) as samples, e.g. images skipped as too long.")
     ap.add_argument("--device", default="cuda:0", help=argparse.SUPPRESS)
     ap.add_argument("--no-quantize", action="store_true",
                     help="Skip mtq.quantize (plain BF16 replay; with --dump-hidden for equivalence tests).")
-    return ap.parse_args()
+    args = ap.parse_args()
+    if not args.save_amax and not (args.samples_only or args.no_quantize):
+        ap.error("--save-amax is required")
+    return args
 
 
 # ---------------------------------------------------------------------------
@@ -143,10 +156,12 @@ def build_samples(datasets, processor, model_forward_params, template_kwargs, ma
     for ds in datasets:
         max_len = ds.get("max_len")
         multimodal = bool(ds.get("multimodal", False))
+        ds["rows"] = ds["samples"] = ds["tokens"] = 0
         with open(ds["path"], encoding="utf-8") as f:
             for i, line in enumerate(f):
                 if ds.get("limit") is not None and i >= ds["limit"]:
                     break
+                ds["rows"] += 1
                 row = json.loads(line)
                 messages = copy.deepcopy(row["messages"])
                 images = []
@@ -195,6 +210,8 @@ def build_samples(datasets, processor, model_forward_params, template_kwargs, ma
                 # B=1 and no padding: the attention mask is all ones and adds nothing.
                 inputs.pop("attention_mask", None)
                 stats["image_samples" if images else "text_samples"] += 1
+                ds["samples"] += 1
+                ds["tokens"] += n
                 samples.append(Sample(idx=len(samples), num_tokens=n, inputs=inputs))
                 if limit is not None and len(samples) >= limit:
                     return samples, stats
@@ -316,8 +333,51 @@ def postprocess_input_amax(model, floor_ratio):
 # Main.
 # ---------------------------------------------------------------------------
 
+def report_samples(args, datasets, samples, stats):
+    """Per-file counts; enforce --min-used-fraction; write --samples-report."""
+    print(f"  {'file':<52} {'rows':>6} {'used':>6} {'tokens':>12}")
+    short = []
+    for ds in datasets:
+        frac = ds["samples"] / ds["rows"] if ds["rows"] else 0.0
+        flag = ""
+        if args.min_used_fraction is not None and frac < args.min_used_fraction:
+            flag = "  << SHORT"
+            short.append(ds["path"])
+        print(f"  {os.path.basename(ds['path']):<52} {ds['rows']:>6} {ds['samples']:>6} {ds['tokens']:>12,}{flag}")
+    if args.samples_report:
+        with open(args.samples_report, "w", encoding="utf-8") as f:
+            json.dump({
+                "samples": len(samples),
+                "tokens": sum(s.num_tokens for s in samples),
+                "stats": dict(stats),
+                "datasets": [{k: ds.get(k) for k in ("path", "max_len", "limit", "multimodal", "rows", "samples", "tokens")}
+                             for ds in datasets],
+            }, f, indent=2)
+    if short:
+        raise SystemExit(f"{len(short)} dataset(s) below --min-used-fraction {args.min_used_fraction}: {short}")
+
+
+def samples_only(args):
+    """Render + tokenize the whole calibration set without touching weights."""
+    from transformers import AutoProcessor
+
+    cfg = load_config(args.model)
+    cls = cfg.get_model_cls()
+    forward_params = set(inspect.signature(cls.forward).parameters) - {"self", "kwargs"}
+    processor = AutoProcessor.from_pretrained(args.processor_dir or args.model_dir)
+    datasets = load_datasets(args.calib_config, args.data_dir)
+    samples, stats = build_samples(datasets, processor, forward_params, json.loads(args.chat_template_kwargs),
+                                   args.max_image_tokens, args.data_dir, args.limit_samples)
+    total_tokens = sum(s.num_tokens for s in samples)
+    print(f"  {len(samples)} samples, {total_tokens:,} tokens; " + ", ".join(f"{k}={v}" for k, v in sorted(stats.items())))
+    report_samples(args, datasets, samples, stats)
+
+
 def main():
     args = parse_args()
+    if args.samples_only:
+        samples_only(args)
+        return
     from transformers import AutoProcessor
 
     device = args.device
@@ -350,13 +410,15 @@ def main():
 
     # Samples first: a bad template or a missing image should fail before
     # minutes of weight loading.
-    processor = AutoProcessor.from_pretrained(args.model_dir)
+    processor = AutoProcessor.from_pretrained(args.processor_dir or args.model_dir)
     datasets = load_datasets(args.calib_config, args.data_dir)
     forward_params = set(inspect.signature(model.forward).parameters) - {"kwargs"}
     samples, stats = build_samples(datasets, processor, forward_params, json.loads(args.chat_template_kwargs),
                                    args.max_image_tokens, args.data_dir, args.limit_samples)
     total_tokens = sum(s.num_tokens for s in samples)
     print(f"  {len(samples)} samples, {total_tokens:,} tokens; " + ", ".join(f"{k}={v}" for k, v in sorted(stats.items())))
+    if args.limit_samples is None:
+        report_samples(args, datasets, samples, stats)
 
     reader = CheckpointReader(args.model_dir)
     mapper = Glm5NextKeyMapper()
