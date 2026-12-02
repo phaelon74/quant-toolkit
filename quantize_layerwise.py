@@ -181,6 +181,17 @@ def build_samples(datasets, processor, model_forward_params, template_kwargs, ma
                     extra["tools"] = row["tools"]
                     stats["with_tools"] += 1
                 last = messages[-1] if messages else {}
+                if (last.get("role") == "assistant" and isinstance(last.get("content"), str)
+                        and "</think>" in last["content"] and not isinstance(last.get("reasoning_content"), str)):
+                    # Templates like GLM's split an inline <think>...</think> off the
+                    # content and re-emit it with the remainder stripped, so the raw
+                    # content is no longer a substring of the render and
+                    # continue_final_message refuses it. Do the split up front, exactly
+                    # as the template would; the rendered text is unchanged.
+                    head, _, tail = last["content"].partition("</think>")
+                    last["reasoning_content"] = head.split("<think>")[-1]
+                    last["content"] = tail
+                    stats["split_inline_think"] += 1
                 if last.get("role") == "assistant" and last.get("tool_calls"):
                     # continue_final_message truncates the render right after the
                     # final message's *content*, which would drop the trailing
