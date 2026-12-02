@@ -1,17 +1,21 @@
 #!/bin/bash
-# NVFP4/MXFP8 quant of TheDrummer/GLM-Steam-320B-A18B-v2 (GLM-5.3-Flash fine-tune)
-# for the Local Inference Lab glm53 runtime (TP2 on 2x RTX PRO 6000).
+# NVFP4 quant of TheDrummer/GLM-Steam-320B-A18B-v2 (GLM-5.3-Flash fine-tune)
+# for Hyperflare (Flare/Helios, glm53 recipe), TP2 on 2x RTX PRO 6000.
 #
-# Output layout = LIL GLM-5.3-Flash ModelOpt MIXED_PRECISION ("original"
-# checkpoint): NVFP4 W4A4 routed experts L3-44, NVFP4 W4A16 MTP experts,
-# MXFP8 attention/indexer/shared experts, BF16 everything else.
+# Output layout = nvidia/GLM-5.3-Flash-FP4-Local, the checkpoint Hyperflare's
+# glm53 recipe is qualified with (ModelOpt MIXED_PRECISION): NVFP4 W4A4 routed
+# experts L3-44 with lossless csf_32x2_v1 block scales, W4A16 NVFP4 MTP
+# experts, the fine-tune's own FP8 blocks (lossless) for MLA/shared experts
+# (and dense MLP + MTP), MXFP8 for KDA q/k/v/o and lm_head, BF16 elsewhere
+# including the vision tower. See GLM-Steam-320B.md.
 #
 # Calibration uses ONE GPU (cuda:0) and host RAM: quantize_layerwise.py loads
 # each decoder layer once per RAM-sized chunk of samples and keeps hidden
 # states in RAM, with resumable snapshots on NVMe.
 #
 # Disk (all on the fast NVMe unless overridden), peak ~1.9 TB:
-#   FP8 source 328 GB + BF16 dequant 640 GB + output ~187 GB
+#   FP8 source 328 GB (kept: Stage F copies and dequantizes from it)
+#   + BF16 dequant 640 GB + output ~178 GB
 #   + spill snapshots up to 2 x CHUNK_GIB while a new one replaces the old.
 #
 # Stages skip work that is already done, so re-running after a failure
@@ -29,11 +33,13 @@ NVME=${NVME:-/media/nvme}
 SRC_FP8=${SRC_FP8:-$NVME/TheDrummer/GLM-Steam-320B-A18B-v2-FP8}
 BASE_META=${BASE_META:-$NVME/zai-org/GLM-5.3-Flash-meta}
 BF16=${BF16:-$NVME/working/GLM-Steam-320B-A18B-v2-BF16}
-WORK=${WORK:-$NVME/working/GLM-Steam-320B-A18B-v2-NVFP4-MXFP8}
-FINAL=${FINAL:-/media/fmodels2/TheHouseOfTheDude/GLM-Steam-320B-A18B-v2/nvfp4-mxfp8}
+WORK=${WORK:-$NVME/working/GLM-Steam-320B-A18B-v2-NVFP4-CSF}
+FINAL=${FINAL:-/media/fmodels2/TheHouseOfTheDude/GLM-Steam-320B-A18B-v2/nvfp4-csf}
 AMAX_DIR=${AMAX_DIR:-$NVME/working/amax}
 SPILL=${SPILL:-$NVME/working/glm_steam_spill}
-REF=${REF:-glm53-ref}                       # Stage-0 capture of the LIL reference checkpoint
+REF_NV=${REF_NV:-glm53-ref/nvidia}          # nvidia/GLM-5.3-Flash-FP4-Local metadata (no weights)
+NV_REPO=nvidia/GLM-5.3-Flash-FP4-Local
+NV_REV=76348ddb2be2e35e39ecfc00e75dc07703f4f3d5  # the revision Hyperflare's glm53 recipe pins
 CHUNK_GIB=${CHUNK_GIB:-360}                 # host RAM for hidden states (768 GB box)
 CALIB_TOML=configs/calib_glm_steam_320b.toml
 
@@ -51,6 +57,12 @@ fi
 if [ ! -f "$BASE_META/config.json" ]; then
     # Tokenizer + processor_config.json (the fine-tune ships no processor config).
     hf download zai-org/GLM-5.3-Flash --local-dir "$BASE_META" --exclude "*.safetensors"
+fi
+if [ ! -f "$REF_NV/headers.jsonl" ]; then
+    # Header-only (~40 MB): names/dtypes/shapes to match, and the chat template
+    # Hyperflare's glm53 frontend accepts.
+    python tools/fetch_hf_headers.py "$NV_REPO" --revision "$NV_REV" --out "$REF_NV/headers.jsonl" \
+        --files config.json chat_template.jinja
 fi
 
 # --- B: dequant FP8 -> BF16 -----------------------------------------------
@@ -97,27 +109,22 @@ if [ ! -f "$INPUT_AMAX" ]; then
 fi
 
 # --- F: export ----------------------------------------------------------------
-stage "F: build mixed NVFP4/MXFP8 checkpoint"
-LAYOUT=()
-if [ -f "$REF/ref-meta/metadata/config.json" ]; then
-    LAYOUT=(--layout-from "$REF/ref-meta/metadata/config.json")
-else
-    echo "WARNING: $REF/ref-meta/metadata/config.json missing; using built-in layout rules."
-fi
-DIFF=()
-if [ -f "$REF/ref-headers.jsonl" ]; then
-    DIFF=(--diff-against "$REF/ref-headers.jsonl")
-else
-    echo "WARNING: $REF/ref-headers.jsonl missing; skipping tensor-for-tensor diff against the reference."
-fi
-# Dry run first: refuses to write anything that does not match the reference.
-python tools/build_glm5_next_mixed_checkpoint.py --source "$BF16" --out "$WORK" \
-    "${LAYOUT[@]}" "${DIFF[@]}" --dry-run --max-size-gib 182
+stage "F: build Hyperflare NVFP4 checkpoint"
+BUILD=(python tools/build_glm5_next_mixed_checkpoint.py --source "$BF16" --fp8-source "$SRC_FP8"
+       --chat-template "$REF_NV/chat_template.jinja" --max-size-gib 170)
+# 1. Conformance: NVIDIA's exact layout, planned from our source, must match the
+#    qualified checkpoint tensor-for-tensor (names, dtypes, shapes).
+"${BUILD[@]}" --out "$WORK" --dry-run --nvidia-exact --diff-against "$REF_NV/headers.jsonl"
+# 2. Our layout (lossless where NVIDIA re-quantizes), preflighted against the
+#    glm53 loader's rules before any weight is written.
+"${BUILD[@]}" --out "$WORK" --dry-run --write-plan "$WORK.plan"
+python tools/check_hyperflare_glm53.py --config "$WORK.plan/config.json" \
+    --headers "$WORK.plan/headers.jsonl" --template "$WORK.plan/chat_template.jinja"
+# 3. Build, then preflight the written checkpoint, values included.
 if [ ! -f "$WORK/model.safetensors.index.json" ]; then
-    CUDA_VISIBLE_DEVICES=0 python tools/build_glm5_next_mixed_checkpoint.py \
-        --source "$BF16" --out "$WORK" --input-amax "$INPUT_AMAX" \
-        "${LAYOUT[@]}" --weight-scale-method mse --max-size-gib 182
+    CUDA_VISIBLE_DEVICES=0 "${BUILD[@]}" --out "$WORK" --input-amax "$INPUT_AMAX" --weight-scale-method mse
 fi
+python tools/check_hyperflare_glm53.py "$WORK"
 
 # --- publish --------------------------------------------------------------
 if [ -e "$FINAL" ]; then
@@ -127,4 +134,4 @@ fi
 mkdir -p "$(dirname "$FINAL")"
 mv "$WORK" "$FINAL"
 echo "Done: $FINAL"
-echo "Serve: see GLM-Steam-320B.md (LIL glm53 container, --quantization modelopt_mixed, TP2)."
+echo "Serve: MODEL=$FINAL scripts/serve_glm_steam_hyperflare.sh (see GLM-Steam-320B.md)."

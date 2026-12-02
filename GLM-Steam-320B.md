@@ -1,37 +1,80 @@
-# GLM-Steam-320B-A18B-v2 → NVFP4/MXFP8 for the LIL glm53 runtime
+# GLM-Steam-320B-A18B-v2 → NVFP4 (lossless CSF scales) for Hyperflare
 
-Runbook for `scripts/quantize_glm_steam_320b.sh`. It quantizes
-[TheDrummer/GLM-Steam-320B-A18B-v2-FP8](https://huggingface.co/TheDrummer/GLM-Steam-320B-A18B-v2-FP8)
-into the checkpoint layout the Local Inference Lab vLLM image serves for GLM-5.3-Flash. The model is a creative-writing/RP
-fine-tune of `zai-org/GLM-5.3-Flash`. Calibration needs one RTX PRO 6000 (`cuda:0`) and host RAM.
-Serving is TP2 on two cards.
+Runbook for `scripts/quantize_glm_steam_320b.sh` and `scripts/serve_glm_steam_hyperflare.sh`. They quantize
+[TheDrummer/GLM-Steam-320B-A18B-v2-FP8](https://huggingface.co/TheDrummer/GLM-Steam-320B-A18B-v2-FP8), a
+creative-writing/RP fine-tune of `zai-org/GLM-5.3-Flash`. The output is a checkpoint that
+[Hyperflare](https://github.com/local-inference-lab/hyperflare-recipes)'s `glm53` recipe loads.
+
+- **Calibration:** one RTX PRO 6000 (`cuda:0`) plus host RAM.
+- **Serving:** Flare at TP2 on two cards.
+
+## How the pieces fit
+
+| Step | Tool | Where |
+|---|---|---|
+| Quantize: calibration, NVFP4/MXFP8 packing, CSF scale encoding | this toolkit | quant box, `cuda:0` |
+| Prepare a runtime core: kernel tuning, graph capture | Hyperflare `ignition export` | serving GPUs |
+| Serve (OpenAI-compatible) | `flare run` | serving GPUs |
+
+Hyperflare does not quantize or calibrate. It prepares an already-quantized ModelOpt checkpoint for its native runtime.
+Any directory whose `config.json` names `Glm5NextForConditionalGeneration` is served by the stock `glm53` recipe. Its
+memory placement is scaled from the recipe's qualified checkpoint, `nvidia/GLM-5.3-Flash-FP4-Local`.
 
 ## Target layout
 
-This mirrors `local-inference-lab/GLM-5.3-Flash-NVFP4-MXFP8-CSF-QAD`, which is what the `glm53-tp2` preset serves.
-Its `quantization_config` is ModelOpt `MIXED_PRECISION`:
+The layout follows `nvidia/GLM-5.3-Flash-FP4-Local@76348dd`, the checkpoint the recipe is qualified with. It keeps the
+same `quantized_layers` declarations, tensor names, dtypes and shapes, and keeps more of the fine-tune where that costs
+nothing:
 
-| Modules | Format | Where the scales come from |
-|---|---|---|
-| Routed experts L3–44 (42 × 288 × 3) | NVFP4 W4A4, group 16 | Weights: MSE block-scale search. Inputs: **calibrated** static `input_scale` |
-| MTP L45 routed experts | NVFP4 W4A16 | Weights only, data-free |
-| KDA q/k/v/o/b/f_a/f_b/g_a/g_b, DSA q_a/q_b/kv_a/kv_b/o, indexer wq_b/wk/weights_proj (incl. L45), shared experts L3–45 | MXFP8 (E4M3, UE8M0 per 32) | Data-free |
-| Dense MLP L0–2, router, mHC, norms, conv1d, embed, lm_head, vision, L45 eh_proj | BF16/FP32 | Copied byte-identical |
+| Modules | Format | Source | NVIDIA |
+|---|---|---|---|
+| Routed experts L3–44 (42 × 288 × 3) | NVFP4 W4A4, group 16, scales **`csf_32x2_v1`** | Weights: MSE block-scale search from the FP32 dequant of the FP8 original. Inputs: **calibrated** static `input_scale` | same |
+| MTP L45 routed experts | W4A16_NVFP4 | Data-free | same |
+| MLA q_a/kv_a/q_b/o (L3…43), shared experts L3–44 | FP8_PB_WO 128×128 | **The fine-tune's own FP8 bytes, copied** (lossless) | same |
+| Dense MLP L0–2 | FP8_PB_WO (`--dense-mlp fp8`) | Copied, lossless | MXFP8 |
+| L45 MLA/shared experts; L45 indexer, kv_b | FP8_PB_WO; BF16 (`--mtp lossless`) | Copied, lossless | MXFP8 |
+| KDA q/k/v/o (34 layers), lm_head | MXFP8 (E4M3, UE8M0 per 32) | Rounded exactly like Hyperflare's `quantize_glm53_attention.py` | same |
+| KDA gates, indexer, kv_b (L0–44), norms, router, mHC, conv1d, embed | BF16/FP32 | Copied | same |
+| Vision tower | BF16 (`--vision bf16`) | Copied | MXFP8 attention + W4A16 NVFP4 MLP |
 
-The LIL runtime decodes routed experts **W4A16**: `expert-activations: bf16`. So decode quality depends entirely on the
-NVFP4 *weight* error, which is why the builder searches block scales by MSE instead of using plain max. That search cuts
-weight error by ~18% vs max on test weights, and it never does worse on any tensor. Prefill runs **A4** in the TP2
-preset, which is where the calibrated input scales matter.
+`--nvidia-exact` switches every deviation back. The script uses that mode as a conformance gate: planned from GLM-Steam's
+real metadata, it matches NVIDIA's checkpoint across all 295,041 tensor names, dtypes and shapes. The only differences are
+46 copied norms, which stay BF16 where NVIDIA's QAD-trained ones are FP32.
 
-The reference's routed-expert scales are also *lossless CSF-compressed*, which saves 9.2 GB. LIL's encoder
-(`trellis_quant`) is not public, so this pipeline emits the uncompressed `original` form and serves it with
-`--quantization modelopt_mixed`. That costs about 4.6 GiB per GPU of KV cache, leaving roughly 650k tokens at FP8 KV
-instead of the reference's 1.84M.
+**Size:** 165.8 GiB (178 GB). That is about 84 GiB per GPU at TP2 before Hyperflare's ~6.5 GiB of graphs, state rows
+and KV pages, versus NVIDIA's 165.2 GiB. `--lm-head bf16` adds 0.3 GiB per GPU.
+
+**CSF.** `csf_32x2_v1` is a lossless re-encoding of the expert block scales: 19.0 GB → ~10.3 GB in NVIDIA's checkpoint. It stores per-row bases,
+4-bit codes and exact exceptions (spec: `local-inference-lab/flashinfer` `docs/csf-scale-blocks.md`). `tools/csf32.py`
+is FlashInfer's public encoder (`scripts/encode_csf.py@f3c1130`), so the bytes match it. Every matrix is decoded and
+compared before it is written.
+
+At TP2 Hyperflare keeps the compressed scales resident and expands them into a shared scratch per layer. That is where
+the memory for 1M context comes from.
+
+**Activations.** On SM120, Hyperflare runs routed experts **W4A16 for decode** and **A4 for prefill**. Prefill uses
+`a1 = max(gate, up)` and `a2 = down` from the checkpoint's `input_scale` (`B12X_W4A16_A4_PREFILL=1`). So:
+- decode quality is entirely the NVFP4 *weight* error, which is why the builder searches block scales by MSE (~17–18%
+  lower error than max, never worse);
+- the calibrated input scales govern prefill.
+
+### Chat template
+
+The `glm53` frontend accepts only two `chat_template.jinja` digests: NVIDIA's, which it annotates in place, and LIL
+NVFP4's, which it replaces with the canonical zai-org template. GLM-Steam's template is zai-org's with one line
+changed: the default `reasoning_effort` is `high` where zai-org and NVIDIA default to `max`. Hyperflare rejects those
+bytes.
+
+The builder therefore writes NVIDIA's template as `chat_template.jinja` and keeps GLM-Steam's as
+`chat_template.finetune.jinja`. The two render identically whenever the request names the effort. Tool results also
+render identically; NVIDIA's copy matches them by scanning rather than sorting. **So send `reasoning_effort: "high"`**
+(or `chat_template_kwargs.reasoning_effort`) to get the fine-tune's default behaviour. Calibration renders with
+GLM-Steam's own template at `high`.
 
 ## Why a new calibrator
 
-`quantize.py --streaming` runs the whole model per batch and moves every decoder layer onto `cuda:0` each time. On one GPU
-that is ~640 GB of weight traffic per batch.
+`quantize.py --streaming` runs the whole model per batch and moves every decoder layer onto `cuda:0` each time. On one
+GPU that is ~640 GB of weight traffic per batch.
 
 `quantize_layerwise.py` inverts the loops:
 
@@ -41,9 +84,8 @@ that is ~640 GB of weight traffic per batch.
 3. Run every sample through it at batch 1, so no pad tokens ever reach an amax.
 4. Keep hidden states in host RAM between layers.
 
-GLM-5.3's mHC residual is `[S, 4, 4096]` BF16, which is 32 KiB/token. `--chunk-gib 360` therefore holds ~11.8M tokens,
-and the ~14k-sample set runs in about 3–4 chunks. Every `--spill-every` layers it snapshots to NVMe, and re-running the
-script resumes from the newest snapshot.
+GLM-5.3's mHC residual is `[S, 4, 4096]` BF16, which is 32 KiB/token. `--chunk-gib 360` therefore holds ~11.8M tokens.
+Every `--spill-every` layers it snapshots to NVMe, and re-running the script resumes from the newest snapshot.
 
 The weight loader is strict. Every checkpoint tensor must land on a module tensor and every parameter must be filled. It
 applies the glm5_next conversion rules itself:
@@ -53,8 +95,7 @@ applies the glm5_next conversion rules itself:
 - per-expert keys
 - HF's keep-in-fp32 dtypes
 
-Tests (`tests/`) check the replay is **bit-exact** against HF `from_pretrained`. That covers text and image samples,
-multi-sample chunks and spill→resume. They also check the calibrated amaxes against an independent reference.
+Tests check the replay is **bit-exact** against HF `from_pretrained`.
 
 ## Calibration mix
 
@@ -65,19 +106,14 @@ The set is 14,000 samples (`data/glm_steam_320b_calib.yaml` plus `configs/calib_
 | Creative writing | 40% | Behemoth sources ×0.58, incl. 700 long-form at 8192 |
 | Roleplay | 15% | Behemoth sources |
 | Code | 10% | Magicoder, OpenCodeReasoning, OpenCodeInstruct, 800 from `agentic_coding_calib_v3.jsonl` |
-| Agentic tool use | 10% | Hermes function calling (single/multi-turn), hermes_reasoning_tool_use, APIGen-MT (8192), OpenHands + SWE-agent trajectories (8192) |
+| Agentic tool use | 10% | Hermes function calling, hermes_reasoning_tool_use, APIGen-MT (8192), OpenHands + SWE-agent trajectories (8192) |
 | Reasoning | 10% | Behemoth sources, `--think-tag think` |
 | Breadth | 8% | Behemoth sources |
 | Vision | 7% | 730 COCO with captions as answers + 250 ChartQA |
 
-The `tool_calling` formatter keeps tool use structured, so the fine-tune's own template renders GLM's real
-`<tools>`/`<tool_call>`/`<arg_key>`/`<|observation|>`/`<tool_response>` tokens. Each tool source was checked by rendering
-real rows. `Agent-Ark/Toucan-1.5M` was rejected because its rows embed Kimi template tokens.
-
-Samples are rendered with `reasoning_effort=high, clear_thinking=false`, matching the serving preset.
-
-`tools/check_calib_spec.py` reports 3 known false positives inherited from the Behemoth spec (datasets-server 501/404 on
-plain JSONL/parquet repos).
+The `tool_calling` formatter keeps tool use structured, so the template renders GLM's real
+`<tools>`/`<tool_call>`/`<arg_key>`/`<|observation|>`/`<tool_response>` tokens. Hyperflare's frontend uses the same GLM
+argument-tag syntax. `Agent-Ark/Toucan-1.5M` was rejected because its rows embed Kimi template tokens.
 
 ## Prerequisites (quant box)
 
@@ -86,136 +122,120 @@ uv pip install -e ".[glm53]"     # transformers>=5.16, flash-linear-attention, d
 python tools/check_modelopt.py   # ModelOpt 0.46.0 + the installed transformers
 python tests/test_layerwise_glm5_next.py          # CPU, seconds
 python tests/test_layerwise_glm5_next_quant.py    # CPU, needs ModelOpt
-python tests/test_build_glm5_next_mixed.py        # CPU
+python tests/test_build_glm5_next_mixed.py        # CPU: Hyperflare layout, CSF, FP8 passthrough, preflight
 ```
 
 `quantize_layerwise.py` refuses to run without `fla.ops.kda`. Without it, transformers runs KDA through a Python-loop
 reference implementation.
 
-### Stage 0: capture the reference layout
-
-Run this once, on the host with the `lil-glm53-tp2` container up. It is read-only. Copy the files into `glm53-ref/`,
-which is gitignored because it holds your API key.
-
-```bash
-cd ~/glm53-ref
-S=/media/fmodels2/containers/huggingface/hub/models--local-inference-lab--GLM-5.3-Flash-NVFP4-MXFP8-CSF-QAD/snapshots/4f90b74165cb1542cca35730b7dfa4d550bcf0ce
-mkdir -p ref-meta && cp -rL "$S"/metadata "$S"/receipts "$S"/manifest.json "$S"/lil-manifest.json "$S"/verification.json "$S"/README.md ref-meta/
-python3 -c 'import json,struct,glob,os,sys; d=sys.argv[1]; fs=sorted(glob.glob(d+"/tensors/*.safetensors"))+sorted(glob.glob(d+"/*.safetensors")); [print(json.dumps({"file":os.path.basename(f),"tensors":{k:[v["dtype"],v["shape"]] for k,v in json.loads(open(f,"rb").read(8+struct.unpack("<Q",open(f,"rb").read(8))[0])[8:]).items() if k!="__metadata__"}})) for f in fs]' "$S" > ref-headers.jsonl
-SP=/opt/venv/lib/python3.12/site-packages
-docker exec lil-glm53-tp2 sh -c "cd $SP && grep -rlE 'nvfp4_csf|modelopt_mixed|MIXED_PRECISION|Glm5Next|glm5_next|mxfp8_e4m3_quantize|_quantize_moe_weight_to_nvfp4' vllm b12x 2>/dev/null" > vllm-src-files.txt
-mkdir -p vllm-src && for f in $(cat vllm-src-files.txt); do mkdir -p "vllm-src/$(dirname $f)"; docker cp "lil-glm53-tp2:$SP/$f" "vllm-src/$f"; done
-docker cp lil-glm53-tp2:/opt/lil/runtime/templates/glm53-flash.jinja ./glm53-flash.jinja
-```
-
-The script uses these files as follows:
-- **`ref-meta/metadata/config.json`** (`--layout-from`): the module→format map comes from the reference's own
-  `quantized_layers`.
-- **`ref-headers.jsonl`** (`--diff-against`): a dry run checks our planned key set, dtypes and shapes tensor-for-tensor
-  before anything is written.
-- **`vllm-src/`** settles the items under "Open items" below.
-
 ## Run
 
 ```bash
-NVME=/path/to/3tb-nvme FINAL=/media/fmodels2/.../nvfp4-mxfp8 scripts/quantize_glm_steam_320b.sh 2>&1 | tee glm_steam.log
+NVME=/path/to/3tb-nvme FINAL=/media/fmodels2/.../nvfp4-csf scripts/quantize_glm_steam_320b.sh 2>&1 | tee glm_steam.log
 ```
 
 | Stage | What | Output |
 |---|---|---|
-| A | `hf download` fine-tune + base non-weight files | `$SRC_FP8`, `$BASE_META` |
+| A | `hf download` fine-tune + base non-weight files; `tools/fetch_hf_headers.py` for NVIDIA's metadata (headers, config, template; ~40 MB, no weights) | `$SRC_FP8`, `$BASE_META`, `glm53-ref/nvidia/` |
 | B | `tools/dequantize_fp8.py` (block-128 FP8 → BF16), `tools/check_dequant.py` | `$BF16` (~640 GB) |
-| C | `build_calib_from_yaml.py`, `build_mm_calib.py` | `data/text/glm_steam_320b_calib_{4096,8192}.jsonl`, `data/multimodal/glm_steam_vision_calib.jsonl` |
+| C | `build_calib_from_yaml.py`, `build_mm_calib.py` | calibration JSONLs |
 | D/E | `quantize_layerwise.py` on `cuda:0` | `$AMAX_DIR/glm_steam_320b_input_amax.safetensors` |
-| F | `build_glm5_next_mixed_checkpoint.py`: dry run + diff, then build (`--max-size-gib 182`) | `$WORK` → `$FINAL` (~175 GiB) |
+| F | `build_glm5_next_mixed_checkpoint.py`, three steps below, then `tools/check_hyperflare_glm53.py` on the result | `$WORK` → `$FINAL` (~166 GiB) |
 
-Peak disk on the NVMe is ~1.9 TB:
-- 328 GB FP8 source
-- 640 GB BF16 dequant
-- ~175 GiB output
-- up to 2 × `CHUNK_GIB` while a spill snapshot replaces the previous one
+Stage F runs three steps:
+1. A dry run with `--nvidia-exact --diff-against` NVIDIA's headers (conformance).
+2. A dry run of our layout with `--write-plan`, preflighted.
+3. The build.
+
+The builder checks that every copied FP8 module dequantizes to exactly the BF16 tensor calibration ran on. Keep
+`$SRC_FP8` until Stage F is done.
+
+Peak disk on the NVMe is ~1.9 TB: 328 GB FP8, 640 GB BF16, ~178 GB output, and up to 2 × `CHUNK_GIB` of spill.
 
 **Do a smoke run first.** Run Stage D by hand with `--limit-samples 64 --spill-dir /tmp/x`. That checks kernels, memory
 and tok/s, and the per-layer log line prints an ETA.
 
 Things to watch in the log:
-- The sample summary: `with_tools`, `ends_with_tool_call`, `image_samples`, `truncated`.
 - `enabled quantizers: 36288 routed-expert input quantizers (layers 3-44)`. Anything else aborts the run.
-- Per layer: load time, tokens/s and ETA.
-- The end report `w13_unhit`/`w2_unhit`. These are experts natural top-8 routing never selected. gate/up fall back to
-  the layer max, down to the peer median.
-- The builder's NVFP4/MXFP8 relative MSE summary.
+- The end report `w13_unhit`/`w2_unhit`. Hyperflare needs a finite positive `input_scale` for every expert. Unhit experts
+  fall back to the layer max (gate/up) or the peer median (down).
+- The builder's summary: NVFP4/MXFP8 relative MSE, `fp8_pb_wo (lossless) … 0.000e+00`, and CSF bytes and exceptions.
+- `PASS: Hyperflare glm53 preflight`.
 
-## Serve (LIL image, TP2)
+## Install Hyperflare (serving box)
 
-The `glm53-tp2` preset is tied to its own CSF checkpoint. The launcher refuses to swap in a non-CSF one ("Choose the
-checkpoint with the model profile, without this preset"). So serve with the profile and pass the preset's settings
-explicitly.
+Python 3.12, CUDA toolkit with `nvcc`/CUPTI, Rust, and the build packages from the Hyperflare docs:
 
-Mount `$FINAL` into the container, e.g. `/media/fmodels2/TheHouseOfTheDude/GLM-Steam-320B-A18B-v2:/models/glm-steam:ro`.
-**Check the resolved plan with `--print-config` before launching:**
-
-```yaml
-    entrypoint: ["/usr/local/bin/lil-serve"]
-    command:
-      - --profile
-      - glm53-flash
-      - --hardware
-      - rtx-pro-6000-pcie
-      - --
-      - --model
-      - /models/glm-steam/nvfp4-mxfp8
-      - --quantization
-      - modelopt_mixed
-      - --served-model-name
-      - GLM-Steam
-      - --tensor-parallel-size
-      - "2"
-      - --decode-context-parallel-size
-      - "2"
-      - --max-model-len
-      - "524288"
-      - --max-num-seqs
-      - "8"
-      - --kv-cache-memory-bytes
-      - "2684354560"        # 2.5 GiB; the CSF preset uses 7.1 GiB. Raise until startup OOMs, then back off.
-      - --gpu-memory-utilization
-      - "0.985"
-      - --port
-      - "8001"
-      - --api-key
-      - ${VLLM_API_KEY}
+```bash
+sudo apt-get install build-essential cmake ninja-build pkg-config protobuf-compiler libssl-dev python3-dev liburing-dev
+git clone https://github.com/local-inference-lab/hyperflare-recipes ~/src/hyperflare-recipes
+cd ~/src/hyperflare-recipes && uv sync --extra test      # ignition[prepare] + flashinfer from Git (torch cu132)
+git clone https://github.com/NVIDIA/hyperflare-inference ~/src/hyperflare-inference
+cd ~/src/hyperflare-inference && cargo build --release --manifest-path flare-cli/Cargo.toml
 ```
 
-The profile already supplies everything else:
-- `mode: mtp` (3 draft tokens)
-- B12X attention/MoE/linear backends
-- the `glm45` reasoning and `glm47` tool parsers
-- the template defaults (`reasoning_effort: high`, `clear_thinking: false`)
-- `expert-activations: bf16`
+Both track `main`. Record the commits you serve with:
 
-The TP2 preset additionally sets `prefill-activations: a4`. Pass it through if the launcher accepts it as an override
-(`--print-config` shows it), or the profile default A16 prefill applies. A16 prefill is slower but never worse in
-accuracy.
+```bash
+git -C ~/src/hyperflare-recipes rev-parse HEAD
+git -C ~/src/hyperflare-inference rev-parse HEAD
+```
+
+The checker below was verified against hyperflare-recipes `557eae9` / hyperflare-inference `2acc3f3`.
+
+## Serve
+
+```bash
+MODEL=/media/fmodels2/.../nvfp4-csf GPUS=2,3 API_KEY_FILE=~/.config/flare/api-key \
+    scripts/serve_glm_steam_hyperflare.sh
+```
+
+The script:
+1. Preflights with the *installed* `ignition`'s format rules.
+2. Runs `ignition export MODEL --gpus 2,3 --max-concurrency 8`. This loads, tunes, compiles and captures; it is long but
+   one-off.
+3. Packs the core with `ignition convert … --form packed`.
+4. Runs `flare run CORE --gpus 2,3 --host 0.0.0.0 --port 8001`.
+
+Pass extra `ignition export` flags as arguments.
+
+**Memory and context.** The recipe's logical context is 1,048,576 tokens. KV pages fill whatever memory is free after
+graph capture. At TP2 each GPU holds ~84 GiB of weights plus ~6.5 GiB of graphs, leaving ~5 GiB on a 95.6 GiB card.
+1M tokens of sparse-attention pages cost ~3.3 GiB per GPU at TP2, and each request's state row is ~80 MB.
+
+`--max-concurrency 8` should therefore leave room for ~1M tokens. Check the export's printed plan. If it does not fit,
+these each free memory:
+- lower `CONCURRENCY`
+- `--no-mtp` (~2 GiB/GPU; drops speculative decoding)
+- `--language-model-only` (drops the vision tower and image graphs)
+
+**Requests.** Send `reasoning_effort: "high"` to match the fine-tune's default. Tool calls use GLM's argument-tag syntax.
+Images go through the replicated vision tower: up to 4 per request, 32 MiB each.
 
 ## Validate
 
-1. `tools/verify_nvfp4_export.py` / `tools/audit_nvfp4_scales.py` on `$FINAL`. Also check the builder's own end-of-run
-   check, which compares the written checkpoint against its plan.
-2. Run these smoke tests in the container: plain chat, a tool call with `tools=[…]`, `<think>` output, an image
-   question, and the MTP acceptance rate in the vLLM logs.
-3. KLD vs the FP8 original: `tools/make_kld_eval_set.py` + `tools/kld_eval.py`, with held-out buckets including code,
-   agentic and vision, built with `--exclude` against the calibration JSONLs. FP8 needs TP4 at shorter context, so it is
-   a separate reference pass. Then run `tools/longform_ab.py` for creative/RP.
+1. `tools/check_hyperflare_glm53.py $FINAL`: structure, scalars, and decode of every CSF matrix. Stage F already runs it.
+2. Smoke tests against Flare:
+   - plain chat
+   - a tool call with `tools=[…]`
+   - `<think>` output at `reasoning_effort` high
+   - an image question
+   - a long-context prompt
+   - MTP acceptance in the dashboard
+3. KLD vs the FP8 original with `tools/make_kld_eval_set.py` + `tools/kld_eval.py`, with held-out creative, RP, code,
+   agentic and vision buckets. Two things to settle:
+   - The reference is FP8 served by vLLM at TP4.
+   - `kld_eval.py` needs `prompt_logprobs` from `/v1/completions`. The glm53 recipe declares prompt-logprob graphs; see
+     `ignition export --help` for the flag, and confirm Flare returns them before relying on cross-runtime KLD.
+4. `tools/longform_ab.py` for creative/RP.
 
-## Open items (settled by the Stage-0 vLLM source capture)
+## Known risks
 
-- **MXFP8 scale rounding.** `--mxfp8-rounding ceil` (default, never saturates) vs `floor` (OCP spec). Both encodings
-  decode correctly. Match vLLM's `mxfp8_e4m3_quantize` once its source is in `glm53-ref/vllm-src/`.
-- **Scalar shapes.** `weight_scale_2`/`input_scale` are written 0-d. If `--diff-against` reports `[]` vs `[1]`, that is
-  the fix.
-- **Per-expert vs shared input scale.** Per-expert input amaxes are kept, and ModelOpt 0.46's layer-wide sync is
-  disabled for this model. If the B12X MoE kernel wants one scale per layer it takes the max itself. Confirm in the
-  captured `b12x`/`modelopt_mixed` loader.
-- **CSF packing** (`tools/pack_nvfp4_csf.py`, optional) to recover the full 1M+ context, if the captured decoder makes
-  the `byte-window4-fixed-stream-u24-exceptions/1` codec unambiguous.
+- **GLM at TP2 is not qualified upstream.** Hyperflare's docs qualify GLM-5.3 at TP4 only. Their `docs/TODO.txt` lists
+  open GLM items, including a speculation error (`INVALID_SPECULATION`) and MLA replay tests. If TP2 misbehaves, try
+  `--no-mtp`, or export at TP4 on all four cards (`GPUS=0,1,2,3`, the qualified configuration).
+- **A different fine-tune changes nothing structurally.** The architecture, shapes and declarations are NVIDIA's, which
+  the conformance gate proves. Numerics differ only through our PTQ weights.
+- **vLLM fallback.** The LIL vLLM image does not read `csf_32x2_v1`. For vLLM, build `--layout lil` instead: plain NVFP4
+  scales, `--quantization modelopt_mixed`, ~650k context at TP2 (see the git history of this file for that serving
+  recipe).
