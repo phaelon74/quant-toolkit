@@ -68,7 +68,7 @@ def as_token_list(encoded):
     return list(encoded)
 
 
-def load_windows(texts_path, tokenizer_dir, seq_len, max_seqs):
+def load_windows(texts_path, tokenizer_dir, seq_len, max_seqs, template_kwargs=None):
     """Tokenize the corpus into fixed-length windows of exactly seq_len tokens.
 
     Fixed length keeps every position equally weighted in the averages and
@@ -96,9 +96,14 @@ def load_windows(texts_path, tokenizer_dir, seq_len, max_seqs):
                 # Mistral v7 rejects non-alternating roles, which ShareGPT
                 # sources do contain. Skip those rows instead of aborting a run
                 # that is otherwise fine.
+                # Tool rows carry their definitions: without them the template
+                # renders no <tools> block, unlike the served request.
+                extra = dict(template_kwargs or {})
+                if row.get("tools"):
+                    extra["tools"] = row["tools"]
                 try:
                     ids = as_token_list(
-                        tok.apply_chat_template(row["messages"], tokenize=True))
+                        tok.apply_chat_template(row["messages"], tokenize=True, **extra))
                 except Exception:
                     rejected[0] += 1
                     continue
@@ -170,7 +175,8 @@ def cmd_collect(args):
 
     print("\n=== corpus ===")
     windows, labels, rejected, doc_lens = load_windows(
-        args.texts, args.tokenizer, args.seq_len, args.max_seqs)
+        args.texts, args.tokenizer, args.seq_len, args.max_seqs,
+        json.loads(args.chat_template_kwargs))
     line("texts", args.texts)
     line("documents tokenized", len(doc_lens))
     if doc_lens:
@@ -345,7 +351,8 @@ def position_buckets(ref, args):
         labels = [str(x) for x in ref["buckets"]]
     elif args.texts and args.tokenizer:
         windows, labels, _, _ = load_windows(args.texts, args.tokenizer,
-                                             seq_len, n_seq)
+                                             seq_len, n_seq,
+                                             json.loads(args.chat_template_kwargs))
         if not np.array_equal(np.asarray(windows, dtype=np.int32),
                               ref["prompt_ids"]):
             print("\n  note: --texts re-tokenized to different windows than the "
@@ -585,6 +592,9 @@ c.add_argument("-k", type=int, default=64,
                help="Top-k logprobs per position. Server needs --max-logprobs >= this.")
 c.add_argument("--concurrency", type=int, default=8)
 c.add_argument("--timeout", type=int, default=600)
+c.add_argument("--chat-template-kwargs", default="{}",
+               help='JSON passed to apply_chat_template, e.g. \'{"reasoning_effort": "high"}\' '
+                    "for GLM-Steam. Both runs must use the same value.")
 c.set_defaults(func=cmd_collect)
 
 m = sub.add_parser("compare", help="Compare two collected .npz files.")
@@ -595,6 +605,7 @@ m.add_argument("--texts", default=None,
                     "per-domain breakdown out of .npz files collected before "
                     "labels were saved; verified against the stored prompt IDs.")
 m.add_argument("--tokenizer", default=None, help="Required with --texts.")
+m.add_argument("--chat-template-kwargs", default="{}", help="Same value as collect.")
 m.set_defaults(func=cmd_compare)
 
 r = sub.add_parser("report", help="Rank many candidates against one reference.")

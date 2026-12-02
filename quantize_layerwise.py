@@ -74,8 +74,13 @@ def parse_args():
     ap.add_argument("--chat-template-kwargs", default='{"reasoning_effort": "high", "clear_thinking": false}',
                     help="JSON passed to apply_chat_template. Default matches the LIL glm53 serving preset.")
     ap.add_argument("--max-image-tokens", type=int, default=2048, help="Per-image visual token cap.")
-    ap.add_argument("--floor-ratio", type=float, default=0.1,
-                    help="Floor each expert input amax at this fraction of its peer median (0 disables).")
+    ap.add_argument("--w13-floor-ratio", type=float, default=0.75,
+                    help="Raise gate/up input amaxes below this x the layer's expert median. Every expert "
+                         "reads the same normalized hidden stream; NVIDIA's qualified GLM-5.3 checkpoint has "
+                         "none below 0.80x. Under-estimates clip A4 prefill; over-estimates cost little.")
+    ap.add_argument("--w2-floor-ratio", type=float, default=0.2,
+                    help="Same for down_proj inputs, which genuinely differ per expert "
+                         "(NVIDIA's lowest is 0.22x the layer median).")
     ap.add_argument("--allow-torch-kda", action="store_true",
                     help="Permit the pure-PyTorch KDA fallback (tests only; orders of magnitude slower).")
     ap.add_argument("--limit-samples", type=int, default=None, help="Use only the first N samples (smoke tests).")
@@ -291,7 +296,7 @@ def postprocess_input_amax(model, floor_ratio):
     leaves NaN or no amax): gate/up fall back to the layer's max over experts
     (every expert in a layer reads the same normalized hidden stream), and
     down_proj to the median of its peers. Low outliers are floored to
-    floor_ratio x peer median.
+    floor_ratio x peer median (a float, or {"w13": ratio, "w2": ratio}).
     """
     raw = defaultdict(dict)  # (layer, kind) -> {expert: value}
     for name, mod in model.named_modules():
@@ -315,12 +320,13 @@ def postprocess_input_amax(model, floor_ratio):
         seen.sort()
         median = seen[len(seen) // 2]
         fallback = max(seen) if kind == "w13" else median
+        ratio = floor_ratio[kind] if isinstance(floor_ratio, dict) else floor_ratio
         for expert, value in experts.items():
             if not (value == value and value > 0):
                 value = fallback
                 report[f"{kind}_unhit"] += 1
-            elif floor_ratio > 0 and value < floor_ratio * median:
-                value = floor_ratio * median
+            elif ratio > 0 and value < ratio * median:
+                value = ratio * median
                 report[f"{kind}_floored"] += 1
             projs = ("gate_proj", "up_proj") if kind == "w13" else ("down_proj",)
             for proj in projs:
@@ -459,7 +465,7 @@ def main():
     print("\nInserting quantizers and calibrating (ModelOpt max, routed-expert inputs only) ...")
     mtq.quantize(model, qcfg, forward_loop)
 
-    amaxes, report = postprocess_input_amax(model, args.floor_ratio)
+    amaxes, report = postprocess_input_amax(model, {"w13": args.w13_floor_ratio, "w2": args.w2_floor_ratio})
     os.makedirs(os.path.dirname(os.path.abspath(args.save_amax)), exist_ok=True)
     from safetensors.torch import save_file
 

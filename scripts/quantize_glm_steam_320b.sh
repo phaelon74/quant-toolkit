@@ -23,6 +23,9 @@
 #   /media/fmodels2  everything this writes, peak ~1.55 TB: BF16 dequant 640 GB
 #                    + output ~178 GB + spill snapshots up to 2 x CHUNK_GIB
 #
+# WEIGHT_SCALE=mse builds the MSE-scaled variant next to the default one
+# (Stage F only; calibration is reused) for a KLD A/B.
+#
 # SMOKE=64 calibrates on the first 64 samples into separate files, then runs
 # only the Stage F dry runs (no checkpoint is written), to prove the pipeline
 # end to end before the full run.
@@ -45,8 +48,14 @@ W=${W:-$DISK/working}
 CALIB=${CALIB:-$W/glm-steam-calib}          # from scripts/build_glm_steam_calib.sh
 BASE_META=${BASE_META:-$DISK/zai-org/GLM-5.3-Flash-meta}
 BF16=${BF16:-$W/GLM-Steam-320B-A18B-v2-BF16}
-WORK=${WORK:-$W/GLM-Steam-320B-A18B-v2-NVFP4-CSF}
-FINAL=${FINAL:-$DISK/TheHouseOfTheDude/GLM-Steam-320B-A18B-v2/nvfp4-csf}
+# NVFP4 expert weight block scales: max (amax/6, ModelOpt's and NVIDIA's PTQ
+# rule; never clips a weight) or mse (per-block search over 0.70-1.10x by
+# unweighted squared error: lower average error, but may clip a block's largest
+# weight). Both reuse the same calibration; build each and pick by KLD.
+WEIGHT_SCALE=${WEIGHT_SCALE:-max}
+case "$WEIGHT_SCALE" in max) SUFFIX="" ;; mse) SUFFIX="-mse" ;; *) echo "WEIGHT_SCALE must be max or mse"; exit 1 ;; esac
+WORK=${WORK:-$W/GLM-Steam-320B-A18B-v2-NVFP4-CSF$SUFFIX}
+FINAL=${FINAL:-$DISK/TheHouseOfTheDude/GLM-Steam-320B-A18B-v2/nvfp4-csf$SUFFIX}
 AMAX_DIR=${AMAX_DIR:-$W/amax}
 SPILL=${SPILL:-$W/glm_steam_spill}
 REF_NV=${REF_NV:-$W/ref/nvidia-GLM-5.3-Flash-FP4-Local}   # metadata only, no weights
@@ -162,8 +171,10 @@ if [ -n "$SMOKE" ]; then
     exit 0
 fi
 # 3. Build, then preflight the written checkpoint, values included.
+# The index is written last, so a $WORK without one is a crashed build: redo it.
 if [ ! -f "$WORK/model.safetensors.index.json" ]; then
-    CUDA_VISIBLE_DEVICES=0 "${BUILD[@]}" --out "$WORK" --input-amax "$INPUT_AMAX" --weight-scale-method mse
+    CUDA_VISIBLE_DEVICES=0 "${BUILD[@]}" --out "$WORK" --input-amax "$INPUT_AMAX" \
+        --weight-scale-method "$WEIGHT_SCALE" --overwrite
 fi
 python tools/check_hyperflare_glm53.py "$WORK"
 

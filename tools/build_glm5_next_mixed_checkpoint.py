@@ -151,7 +151,21 @@ class Layout:
         layers = qc.get("quantized_layers")
         if not layers:
             raise SystemExit(f"{path}: quantization_config has no quantized_layers map")
-        return cls("from-config", num_layers, entries={name: dict(spec) for name, spec in layers.items()}), qc
+        entries = {name: dict(spec) for name, spec in layers.items()}
+        # This builder writes csf_32x2_v1 or plain block scales only. Any other
+        # declared encoding (e.g. vLLM's slab "csf") would describe tensors it
+        # never wrote, so drop it and write plain scales.
+        stripped = 0
+        for spec in entries.values():
+            enc = spec.get("weight_scale_encoding")
+            if enc is not None and enc != csf32.ENCODING:
+                del spec["weight_scale_encoding"]
+                stripped += 1
+        if stripped:
+            print(f"  --layout-from: dropped an unsupported weight_scale_encoding from {stripped} entries "
+                  f"(writing plain scales); only {csf32.ENCODING} is packed")
+        qc = {**qc, "quantized_layers": copy.deepcopy(entries)}   # the config we write matches what we write
+        return cls("from-config", num_layers, entries=entries), qc
 
     def spec(self, module: str) -> dict | None:
         if self.entries is not None:
@@ -621,7 +635,9 @@ def main() -> int:
             return store.get_tensor(module + ".weight").to(device).float()
 
         done_modules = set()
-        for i, key in enumerate(sorted(weight_map)):
+        # Source-shard order: one sequential pass per shard instead of name
+        # order (layers.10 before layers.2), which seeks across all 640 GB.
+        for i, key in enumerate(sorted(weight_map, key=lambda k: (weight_map[k], k))):
             module = key[: -len(".weight")] if key.endswith(".weight") else None
             spec = plan.get(module) if module else None
             if spec is None:

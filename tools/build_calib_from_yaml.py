@@ -64,6 +64,9 @@ ap.add_argument("--exclude", nargs="*", default=[],
                      "Use when building a held-out eval set: a different --seed "
                      "reshuffles but can still draw the same rows, so only an "
                      "explicit exclusion makes the split actually disjoint.")
+ap.add_argument("--sample-scale", type=float, default=1.0,
+                help="Multiply every source's num_samples (at least 1 each), e.g. 0.05 "
+                     "for a small held-out eval set drawn from the same sources.")
 ap.add_argument("--retries", type=int, default=3,
                 help="Attempts per source. A load or mid-stream failure (network, "
                      "rate limit) restarts that source after a backoff instead of "
@@ -400,14 +403,21 @@ def _from_sharegpt_tools(example) -> tuple[list, list] | None:
         who = str(turn.get("from", "")).lower()
         value = turn.get("value", "")
         if who == "system":
-            found = _TOOLS_XML_RE.search(value or "")
-            if found and not tools:
-                body = found.group(1).strip()
-                parsed = _maybe_json(body)
-                if not isinstance(parsed, list):
-                    # Hermes sometimes lists one JSON object per line.
-                    parsed = [_maybe_json(line) for line in body.splitlines() if line.strip()]
-                tools = _norm_tools(parsed)
+            if not tools:
+                # Hermes prompts mention an empty "<tools></tools>" in their prose
+                # before the real block: take the first block that parses.
+                for body in (blk.strip() for blk in _TOOLS_XML_RE.findall(value or "")):
+                    if not body:
+                        continue
+                    parsed = _maybe_json(body)
+                    if isinstance(parsed, dict):
+                        parsed = [parsed]
+                    elif not isinstance(parsed, list):
+                        # Hermes sometimes lists one JSON object per line.
+                        parsed = [_maybe_json(line) for line in body.splitlines() if line.strip()]
+                    tools = _norm_tools(parsed)
+                    if tools:
+                        break
             text = clean(_TOOLS_XML_RE.sub("", value or ""))
             # Drop Hermes' own tool-format instructions: the target template
             # writes its own, and two competing formats are off-distribution.
@@ -615,6 +625,9 @@ def main():
     random.seed(seed)
 
     entries = [e for e in spec.get("datasets", []) if int(e.get("num_samples", 0)) > 0]
+    if args.sample_scale != 1.0:
+        for e in entries:
+            e["num_samples"] = max(1, round(int(e["num_samples"]) * args.sample_scale))
     planned = sum(int(e["num_samples"]) for e in entries)
     default_len = int(spec.get("max_seq_length", 4096))
     print(f"Spec: {args.yaml}")

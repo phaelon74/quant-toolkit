@@ -144,6 +144,20 @@ open(f"{root}/READY", "w").write("\n".join(lines) + "\n")
 EOF
 fi
 (cd "$CALIB" && sha256sum --quiet -c SHA256SUMS)
+
+stage "7: held-out KLD eval set (not used for calibration)"
+# Same sources and mix at 5% scale, a different seed, and an explicit
+# exclusion of every calibration row (a new seed alone can redraw the same
+# rows). Bucket labels are kept for tools/kld_eval.py's per-domain breakdown.
+# Text only: KLD scores token IDs, which cannot carry images.
+if [ ! -f "$CALIB/eval/.done" ]; then
+    mkdir -p "$CALIB/eval"
+    python tools/build_calib_from_yaml.py --yaml data/glm_steam_320b_calib.yaml \
+        --output "$CALIB/eval/glm_steam_eval.jsonl" --think-tag think --seed 1234 --sample-scale 0.05 \
+        --keep-bucket --top-up --exclude "$CALIB"/text/glm_steam_320b_calib_*.jsonl \
+        --report "$CALIB/reports/eval.json"
+    touch "$CALIB/eval/.done"
+fi
 cat "$CALIB/READY"
 echo
 echo "Calibration set ready: $CALIB"

@@ -28,7 +28,7 @@ nothing:
 
 | Modules | Format | Source | NVIDIA |
 |---|---|---|---|
-| Routed experts L3–44 (42 × 288 × 3) | NVFP4 W4A4, group 16, scales **`csf_32x2_v1`** | Weights: MSE block-scale search from the FP32 dequant of the FP8 original. Inputs: **calibrated** static `input_scale` | same |
+| Routed experts L3–44 (42 × 288 × 3) | NVFP4 W4A4, group 16, scales **`csf_32x2_v1`** | Weights: block scales from the FP32 dequant of the FP8 original (`max` by default; `mse` variant for A/B). Inputs: **calibrated** static `input_scale` | same |
 | MTP L45 routed experts | W4A16_NVFP4 | Data-free | same |
 | MLA q_a/kv_a/q_b/o (L3…43), shared experts L3–44 | FP8_PB_WO 128×128 | **The fine-tune's own FP8 bytes, copied** (lossless) | same |
 | Dense MLP L0–2 | FP8_PB_WO (`--dense-mlp fp8`) | Copied, lossless | MXFP8 |
@@ -53,10 +53,23 @@ At TP2 Hyperflare keeps the compressed scales resident and expands them into a s
 the memory for 1M context comes from.
 
 **Activations.** On SM120, Hyperflare runs routed experts **W4A16 for decode** and **A4 for prefill**. Prefill uses
-`a1 = max(gate, up)` and `a2 = down` from the checkpoint's `input_scale` (`B12X_W4A16_A4_PREFILL=1`). So:
-- decode quality is entirely the NVFP4 *weight* error, which is why the builder searches block scales by MSE (~17–18%
-  lower error than max, never worse);
-- the calibrated input scales govern prefill.
+`a1 = max(gate, up)` and `a2 = down` from the checkpoint's `input_scale` (`B12X_W4A16_A4_PREFILL=1`). The recipe sets
+that unconditionally for CSF experts (`recipes/glm53/weights.py`, `bootstrap.py`), and there is no A16-prefill switch,
+so the calibration pass cannot be skipped. So:
+- decode quality is entirely the NVFP4 *weight* error;
+- the calibrated input scales govern prefill, per expert (Hyperflare passes a vector of 288 values per layer).
+
+**Input-scale floors.** An under-estimated input scale clips A4 prefill; an over-estimate only costs a little FP8
+block-scale resolution. NVIDIA's qualified checkpoint has no gate/up scale below 0.80× its layer's expert median and no
+down scale below 0.22× (measured on all 12,096 experts in its `model-inputscales.safetensors`). Rarely routed experts can
+calibrate far lower on too few tokens, so the calibrator floors gate/up at 0.75× and down at 0.2× of the layer median
+(`--w13-floor-ratio`, `--w2-floor-ratio`). Experts never routed get the layer max (gate/up) or median (down).
+
+**Weight block scales: `max` vs `mse`.** `max` (amax/6) is ModelOpt's rule and never clips a weight. `mse` searches
+each 16-weight block's scale over 0.70–1.10× for the lowest unweighted squared error: about 17% lower average error,
+but it can clip a block's largest weight, and nothing weights the error by how much the activations use that weight.
+The default build is `max`. `WEIGHT_SCALE=mse` builds the other variant from the same calibration (Stage F only), so
+KLD can decide.
 
 ### Chat template
 
@@ -149,6 +162,9 @@ It guards against a short set:
 - The script fails, and writes no `READY`, if any bucket keeps under `FILL` (97%) of its plan, the vision set is under
   99%, or any file has under 97% usable rows (e.g. images too long for `max_len`).
 
+A last stage writes a held-out KLD eval set to `$CALIB/eval/` (5% of the mix, seed 1234, calibration rows excluded).
+It is not part of the frozen set.
+
 To rebuild one part, delete `$CALIB/text`, `$CALIB/multimodal` or `$CALIB/processor` and rerun. `READY` is cleared
 automatically. Image paths in the vision JSONL are absolute, so don't move `$CALIB` after building.
 
@@ -183,8 +199,8 @@ memory and tok/s, and the per-layer log line prints an ETA for the full run.
 
 Things to watch in the log:
 - `enabled quantizers: 36288 routed-expert input quantizers (layers 3-44)`. Anything else aborts the run.
-- The end report `w13_unhit`/`w2_unhit`. Hyperflare needs a finite positive `input_scale` for every expert. Unhit experts
-  fall back to the layer max (gate/up) or the peer median (down).
+- The end report `w13_unhit`/`w2_unhit`/`w13_floored`/`w2_floored`. Hyperflare needs a finite positive `input_scale` for
+  every expert. Hundreds of floored experts in one layer would mean that layer saw too little data.
 - The builder's summary: NVFP4/MXFP8 relative MSE, `fp8_pb_wo (lossless) … 0.000e+00`, and CSF bytes and exceptions.
 - `PASS: Hyperflare glm53 preflight`.
 
@@ -248,8 +264,12 @@ Images go through the replicated vision tower: up to 4 per request, 32 MiB each.
    - an image question
    - a long-context prompt
    - MTP acceptance in the dashboard
-3. KLD vs the FP8 original with `tools/make_kld_eval_set.py` + `tools/kld_eval.py`, with held-out creative, RP, code,
-   agentic and vision buckets. Two things to settle:
+3. KLD vs the FP8 original with `tools/kld_eval.py` on the held-out set the calibration script writes
+   (`$CALIB/eval/glm_steam_eval_{4096,8192}.jsonl`: same sources, seed 1234, every calibration row excluded, bucket
+   labels kept). Pass `--tokenizer $CALIB/processor --chat-template-kwargs '{"reasoning_effort": "high"}'` to both
+   runs; tool rows are rendered with their tool definitions. KLD scores token IDs, so vision is covered by the smoke
+   tests, not KLD. (`make_kld_eval_set.py` reads `{"text"}` rows only and does not apply here.) Compare the `max` and
+   `mse` builds this way. Two things to settle:
    - The reference is FP8 served by vLLM at TP4.
    - `kld_eval.py` needs `prompt_logprobs` from `/v1/completions`. The glm53 recipe declares prompt-logprob graphs; see
      `ignition export --help` for the flag, and confirm Flare returns them before relying on cross-runtime KLD.
