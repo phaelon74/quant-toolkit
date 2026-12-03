@@ -55,8 +55,8 @@ def reference_amax(ref, samples_in):
 
         handles.append(experts.register_forward_pre_hook(hook))
     with torch.no_grad():
-        for ids in samples_in:
-            ref(input_ids=ids, use_cache=False)
+        for inp in samples_in:
+            ref(**inp, use_cache=False)
     for h in handles:
         h.remove()
     return out
@@ -71,7 +71,7 @@ def main() -> int:
                                  LayerwiseOptions, ModuleMaterializer, Sample)
     from models import load_config
     from quant_cfg import apply_quant_overrides, expand_enable_overrides
-    from quantize_layerwise import postprocess_input_amax, validate_enabled_quantizers
+    from quantize_layerwise import postprocess_input_amax, use_plain_conv3d, validate_enabled_quantizers
     from streaming_loader import patch_quant_fused_experts_setup_for_meta
 
     torch.manual_seed(0)
@@ -90,7 +90,17 @@ def main() -> int:
         src.save_pretrained(tmp)
         ref = Glm5NextForConditionalGeneration.from_pretrained(tmp, dtype=torch.bfloat16, attn_implementation="sdpa").eval()
         lengths = [37, 64, 21, 50]
-        samples_in = [torch.randint(10, 400, (1, n)) for n in lengths]
+        samples_in = [{"input_ids": torch.randint(10, 400, (1, n))} for n in lengths]
+        # An image sample: the vision tower runs inside mtq.quantize, where
+        # ModelOpt has wrapped its Conv3d patch_embed (disabled quantizers must
+        # leave it a plain conv; ModelOpt's NVFP4 implicit-GEMM kernel is CUDA
+        # only, so on CPU this fails unless use_plain_conv3d ran).
+        img_ids = torch.cat([torch.randint(10, 400, (1, 9)),
+                             torch.tensor([[cfg.image_start_token_id] + [cfg.image_token_id] * 4 + [cfg.image_end_token_id]]),
+                             torch.randint(10, 400, (1, 7))], dim=1)
+        samples_in.append({"input_ids": img_ids, "pixel_values": torch.randn(16, 3 * 2 * 14 * 14),
+                           "image_grid_thw": torch.tensor([[1, 4, 4]])})
+        lengths.append(img_ids.shape[1])
         want = reference_amax(ref, samples_in)
 
         model_cfg = load_config("glm_steam_320b")
@@ -109,7 +119,7 @@ def main() -> int:
                                (meta.lm_head, "lm_head.")):
             mat.materialize(module, prefix, "cpu", model_key_prefix=prefix)
 
-        samples = [Sample(idx=i, num_tokens=n, inputs={"input_ids": ids}) for i, (n, ids) in enumerate(zip(lengths, samples_in))]
+        samples = [Sample(idx=i, num_tokens=n, inputs=dict(inp)) for i, (n, inp) in enumerate(zip(lengths, samples_in))]
         engine = LayerwiseCalibrator(meta, lm.layers, mat, mapper.layer_prefix, list(cfg.text_config.layer_types),
                                      samples, LayerwiseOptions(chunk_tokens=90, device="cpu"))
 
@@ -120,6 +130,7 @@ def main() -> int:
 
         def forward_loop(m):
             validate_enabled_quantizers(m, 6, 3, 8)
+            use_plain_conv3d(m)
             engine.run()
 
         mtq.quantize(meta, qcfg, forward_loop)

@@ -427,8 +427,11 @@ class LayerwiseCalibrator:
         shutil.rmtree(tmp, ignore_errors=True)
         tmp.mkdir(parents=True)
         t0 = time.time()
+        # After a chunk's last layer the hidden states are spent: the marker
+        # carries only the calibrator maxima and tells a resume to skip the chunk.
+        finished = layer_idx == len(self.layers) - 1
         shard, shard_bytes, shard_no = {}, 0, 0
-        for s in chunk:
+        for s in ([] if finished else chunk):
             shard[f"h{s.idx}"] = s.hidden.contiguous()
             if s.topk is not None:
                 shard[f"t{s.idx}"] = s.topk.contiguous()
@@ -438,7 +441,8 @@ class LayerwiseCalibrator:
                 shard, shard_bytes, shard_no = {}, 0, shard_no + 1
         if shard:
             save_file(shard, str(tmp / f"hidden-{shard_no:05d}.safetensors"))
-        torch.save({s.idx: s.kwargs for s in chunk}, tmp / "kwargs.pt")
+        if not finished:
+            torch.save({s.idx: s.kwargs for s in chunk}, tmp / "kwargs.pt")
         self.save_calib_state(str(tmp / "calib_amax.safetensors"))
         with open(tmp / "state.json", "w") as f:
             json.dump({"chunk": chunk_idx, "layer": layer_idx, "samples": [s.idx for s in chunk]}, f)
@@ -516,6 +520,12 @@ class LayerwiseCalibrator:
                 if c_idx == resume_state["chunk"]:
                     if [s.idx for s in chunk] != resume_state["samples"]:
                         raise RuntimeError("spill does not match the current sample set; rebuild with the same inputs")
+                    if resume_state["layer"] == len(self.layers) - 1:
+                        n = self.load_calib_state(str(resume_from / "calib_amax.safetensors"))
+                        self.log(f"Resumed after chunk {c_idx + 1} ({resume_from}): {n} calibrator amaxes")
+                        work_done += n_layers * chunk_tokens
+                        resume_state = None
+                        continue
                     self._restore_spill(resume_from, chunk)
                     start_layer = resume_state["layer"] + 1
                     work_done += start_layer * chunk_tokens
@@ -566,6 +576,9 @@ class LayerwiseCalibrator:
                 if (self.opts.spill_dir and self.opts.spill_every
                         and (l_idx + 1) % self.opts.spill_every == 0 and l_idx + 1 < n_layers):
                     self._spill(c_idx, l_idx, chunk)
+            if (self.opts.spill_dir and self.opts.spill_every and n_layers == len(self.layers)
+                    and c_idx + 1 < len(chunks)):
+                self._spill(c_idx, n_layers - 1, chunk)
 
             if self.opts.dump_hidden:
                 dumped.update({f"h{s.idx}": s.hidden.contiguous() for s in chunk})

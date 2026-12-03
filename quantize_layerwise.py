@@ -84,6 +84,10 @@ def parse_args():
     ap.add_argument("--allow-torch-kda", action="store_true",
                     help="Permit the pure-PyTorch KDA fallback (tests only; orders of magnitude slower).")
     ap.add_argument("--limit-samples", type=int, default=None, help="Use only the first N samples (smoke tests).")
+    ap.add_argument("--inline-think-split", choices=("last", "first"), default="last",
+                    help="Where a final assistant turn with several </think> is split: 'last' renders exactly "
+                         "as GLM's template does; 'first' reproduces builds before 46334e6, only to resume a "
+                         "calibration started with them (a resume needs the same samples).")
     ap.add_argument("--max-layers", type=int, default=None, help="Stop after N layers (equivalence tests).")
     ap.add_argument("--dump-hidden", default=None, help="Save every sample's final hidden state (equivalence tests, small runs).")
     ap.add_argument("--samples-only", action="store_true",
@@ -154,7 +158,8 @@ def _media_path(ref, dataset_path, data_dir):
     raise FileNotFoundError(f"image {ref} not found relative to {data_dir} or {Path(dataset_path).parent}")
 
 
-def build_samples(datasets, processor, model_forward_params, template_kwargs, max_image_tokens, data_dir, limit):
+def build_samples(datasets, processor, model_forward_params, template_kwargs, max_image_tokens, data_dir, limit,
+                  think_split="last"):
     from PIL import Image
 
     samples, stats = [], defaultdict(int)
@@ -191,7 +196,7 @@ def build_samples(datasets, processor, model_forward_params, template_kwargs, ma
                     # content = after the last); the rendered text is unchanged.
                     parts = last["content"].split("</think>")
                     last["reasoning_content"] = parts[0].split("<think>")[-1]
-                    last["content"] = parts[-1]
+                    last["content"] = parts[-1] if think_split == "last" else "</think>".join(parts[1:])
                     stats["split_inline_think"] += 1
                 if last.get("role") == "assistant" and last.get("tool_calls"):
                     # continue_final_message truncates the render right after the
@@ -295,6 +300,27 @@ def validate_enabled_quantizers(model, num_layers, first_moe, num_experts):
     print(f"  enabled quantizers: {enabled} routed-expert input quantizers (layers {first_moe}-{num_layers - 1})")
 
 
+def use_plain_conv3d(model):
+    """Run ModelOpt's Conv3d wrappers (the vision patch_embed) as plain conv.
+
+    ModelOpt routes a QuantConv3d whose quantizers are *configured* NVFP4 to a
+    JIT-compiled implicit-GEMM kernel even when they are disabled, as all of
+    ours outside the routed experts are (validate_enabled_quantizers). That
+    kernel is not cuDNN's conv and needs nvcc at run time. Disabled quantizers
+    pass tensors through, so the default path is exactly nn.Conv3d.
+    """
+    n = 0
+    for name, mod in model.named_modules():
+        if hasattr(mod, "_should_use_implicit_gemm"):
+            if any(getattr(getattr(mod, q, None), "is_enabled", False)
+                   for q in ("input_quantizer", "weight_quantizer", "output_quantizer")):
+                raise RuntimeError(f"{name}: Conv3d quantizer unexpectedly enabled")
+            mod._should_use_implicit_gemm = lambda: False
+            n += 1
+    if n:
+        print(f"  {n} Conv3d module(s) set to plain conv (quantizers disabled)")
+
+
 # ---------------------------------------------------------------------------
 # Post-processing.
 # ---------------------------------------------------------------------------
@@ -385,7 +411,8 @@ def samples_only(args):
     processor = AutoProcessor.from_pretrained(args.processor_dir or args.model_dir)
     datasets = load_datasets(args.calib_config, args.data_dir)
     samples, stats = build_samples(datasets, processor, forward_params, json.loads(args.chat_template_kwargs),
-                                   args.max_image_tokens, args.data_dir, args.limit_samples)
+                                   args.max_image_tokens, args.data_dir, args.limit_samples,
+                                   args.inline_think_split)
     total_tokens = sum(s.num_tokens for s in samples)
     print(f"  {len(samples)} samples, {total_tokens:,} tokens; " + ", ".join(f"{k}={v}" for k, v in sorted(stats.items())))
     report_samples(args, datasets, samples, stats)
@@ -432,7 +459,8 @@ def main():
     datasets = load_datasets(args.calib_config, args.data_dir)
     forward_params = set(inspect.signature(model.forward).parameters) - {"kwargs"}
     samples, stats = build_samples(datasets, processor, forward_params, json.loads(args.chat_template_kwargs),
-                                   args.max_image_tokens, args.data_dir, args.limit_samples)
+                                   args.max_image_tokens, args.data_dir, args.limit_samples,
+                                   args.inline_think_split)
     total_tokens = sum(s.num_tokens for s in samples)
     print(f"  {len(samples)} samples, {total_tokens:,} tokens; " + ", ".join(f"{k}={v}" for k, v in sorted(stats.items())))
     if args.limit_samples is None:
@@ -472,6 +500,7 @@ def main():
 
     def forward_loop(m):
         validate_enabled_quantizers(m, num_layers, first_moe, num_experts)
+        use_plain_conv3d(m)
         engine.run()
 
     print("\nInserting quantizers and calibrating (ModelOpt max, routed-expert inputs only) ...")

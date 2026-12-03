@@ -63,6 +63,9 @@ NV_REPO=nvidia/GLM-5.3-Flash-FP4-Local
 NV_REV=76348ddb2be2e35e39ecfc00e75dc07703f4f3d5  # the revision Hyperflare's glm53 recipe pins
 CHUNK_GIB=${CHUNK_GIB:-360}                 # host RAM for hidden states (768 GB box)
 SMOKE=${SMOKE:-}                            # e.g. 64: calibrate on N samples, dry-run Stage F, stop
+# 'first' only to resume a calibration started before commit 46334e6 (renders
+# the 5 multi-</think> samples as that run did, so the chunks match).
+THINK_SPLIT=${THINK_SPLIT:-last}
 export HF_HUB_CACHE=${HF_HUB_CACHE:-$DISK/hf-cache/hub}
 
 INPUT_AMAX=$AMAX_DIR/glm_steam_320b_input_amax.safetensors
@@ -147,7 +150,7 @@ if [ ! -f "$INPUT_AMAX" ]; then
         --save-amax "$INPUT_AMAX" \
         --amax-checkpoint "$CALIB_STATE" \
         --chunk-gib "$CHUNK_GIB" \
-        --spill-dir "$SPILL" --spill-every 8 \
+        --spill-dir "$SPILL" --spill-every 8 --inline-think-split "$THINK_SPLIT" \
         "${EXTRA[@]}"
     rm -rf "$SPILL"/chunk*_layer*
 fi

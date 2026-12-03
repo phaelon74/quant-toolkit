@@ -148,6 +148,28 @@ def main() -> int:
         else:
             print("resume from spill: identical")
 
+        # Crash between chunks (as in a capture failure at the start of chunk 2):
+        # with spill_every=6 the only spill is the end-of-chunk-0 marker, which
+        # holds no hidden states. Resume must skip chunk 0 and redo chunk 1.
+        spill_b = Path(tmp) / "spill_b"
+        opts3 = LayerwiseOptions(chunk_tokens=110, device="cpu", spill_dir=str(spill_b), spill_every=6)
+        LayerwiseCalibrator(meta, lm.layers, mat, mapper.layer_prefix, layer_types, make_samples(), opts3).run()
+        markers = sorted(p.name for p in spill_b.glob("chunk*_layer*"))
+        marker_files = sorted(f.name for f in (spill_b / "chunk000_layer005").iterdir()) if markers else []
+        dump3 = Path(tmp) / "dump_after_chunk.safetensors"
+        opts4 = LayerwiseOptions(chunk_tokens=110, device="cpu", dump_hidden=str(dump3),
+                                 spill_dir=str(spill_b), spill_every=0, resume=True)
+        LayerwiseCalibrator(meta, lm.layers, mat, mapper.layer_prefix, layer_types, make_samples(), opts4).run()
+        after = load_file(str(dump3))
+        if markers != ["chunk000_layer005"] or any(f.startswith("hidden") for f in marker_files):
+            print(f"FAIL: expected one hidden-free end-of-chunk marker, got {markers} {marker_files}")
+            failures += 1
+        elif sorted(after) != ["h2", "h3"] or not all(torch.equal(after[k], got[k]) for k in ("h2", "h3")):
+            print(f"FAIL: resume after a finished chunk should redo only samples 2-3 identically, got {sorted(after)}")
+            failures += 1
+        else:
+            print("resume after a finished chunk: identical")
+
         for i in range(len(lengths)):
             # HF hidden_states[-1] is post-norm; the decoder output before
             # hc_head+norm is what the engine holds, so compare via the same
