@@ -187,10 +187,11 @@ def build_samples(datasets, processor, model_forward_params, template_kwargs, ma
                     # content and re-emit it with the remainder stripped, so the raw
                     # content is no longer a substring of the render and
                     # continue_final_message refuses it. Do the split up front, exactly
-                    # as the template would; the rendered text is unchanged.
-                    head, _, tail = last["content"].partition("</think>")
-                    last["reasoning_content"] = head.split("<think>")[-1]
-                    last["content"] = tail
+                    # as GLM's template does (reasoning = before the first </think>,
+                    # content = after the last); the rendered text is unchanged.
+                    parts = last["content"].split("</think>")
+                    last["reasoning_content"] = parts[0].split("<think>")[-1]
+                    last["content"] = parts[-1]
                     stats["split_inline_think"] += 1
                 if last.get("role") == "assistant" and last.get("tool_calls"):
                     # continue_final_message truncates the render right after the
