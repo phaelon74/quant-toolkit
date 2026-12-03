@@ -508,6 +508,7 @@ class LayerwiseCalibrator:
         run_start = time.time()
         work_total = n_layers * total_tokens
         work_done = 0
+        work_resumed = None
         dumped: dict[str, torch.Tensor] = {}
 
         for c_idx, chunk in enumerate(chunks):
@@ -566,8 +567,10 @@ class LayerwiseCalibrator:
                     torch.cuda.empty_cache()
 
                 work_done += chunk_tokens
+                if work_resumed is None:
+                    work_resumed = work_done - chunk_tokens  # restored from a spill, not timed here
                 elapsed = time.time() - run_start
-                eta = elapsed / max(work_done, 1) * (work_total - work_done)
+                eta = elapsed / max(work_done - work_resumed, 1) * (work_total - work_done)
                 self.log(f"  layer {l_idx:2d} [{self.layer_types[l_idx]}] load {t_load:5.1f}s  "
                          f"run {t_run:6.1f}s  {chunk_tokens / max(t_run, 1e-6):,.0f} tok/s  "
                          f"ETA {eta / 3600:.1f}h")
