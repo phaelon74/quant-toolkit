@@ -228,19 +228,31 @@ git -C ~/src/hyperflare-inference rev-parse HEAD
 
 The checker below was verified against hyperflare-recipes `557eae9` / hyperflare-inference `2acc3f3`.
 
+**Known-good export (2026-12-04, GPUs 0,1, TP2).** recipes main ran ahead of its own `uv.lock`: #150 needs
+`AsyncTransferChannel` and #147 needs `contract.default_field_encoding`, neither in the locked ignition `c513e46a`.
+What exported:
+
+- recipes `3e90bb53` (the last `uv.lock` update), `uv sync --locked --extra test`. Check out other recipes commits
+  without re-syncing: the package is editable and a sync undoes the patch below.
+- FlashInfer `5a8ceed8` patched by hand: `experimental/b12x/.../catalog.py` and `comm/pcie/_preparation.py` must
+  declare `__b12x_source_dependencies__` (fixed upstream in `fb816e742`).
+- `liburing-dev` installed (io_uring bounce reads).
+- `--no-mtp`: with MTP, warming the speculative graphs hits `cudaErrorIllegalAddress` in the MXFP8 GEMV on KDA
+  `input_proj`. Every non-speculative graph passes.
+
 ## Serve
 
 ```bash
-MODEL=/media/fmodels2/.../nvfp4-csf GPUS=2,3 API_KEY_FILE=~/.config/flare/api-key \
+MODEL=/media/fmodels2/.../nvfp4-csf GPUS=0,1 API_KEY_FILE=~/.config/flare/api-key \
     scripts/serve_glm_steam_hyperflare.sh
 ```
 
 The script:
 1. Preflights with the *installed* `ignition`'s format rules.
-2. Runs `ignition export MODEL --gpus 2,3 --max-concurrency 8`. This loads, tunes, compiles and captures; it is long but
+2. Runs `ignition export MODEL --gpus 0,1 --max-concurrency 8`. This loads, tunes, compiles and captures; it is long but
    one-off.
 3. Packs the core with `ignition convert … --form packed`.
-4. Runs `flare run CORE --gpus 2,3 --host 0.0.0.0 --port 8001`.
+4. Runs `flare run CORE --gpus 0,1 --host 0.0.0.0 --port 8001`.
 
 Pass extra `ignition export` flags as arguments.
 

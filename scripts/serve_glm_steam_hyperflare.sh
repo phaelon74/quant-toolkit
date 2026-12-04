@@ -28,7 +28,7 @@ cd "$(dirname "$0")/.."
 HF_RECIPES=${HF_RECIPES:-$HOME/src/hyperflare-recipes}
 FLARE=${FLARE:-$HOME/src/hyperflare-inference/flare-cli/target/release/flare}
 MODEL=${MODEL:-/media/fmodels2/TheHouseOfTheDude/GLM-Steam-320B-A18B-v2/nvfp4-csf}
-GPUS=${GPUS:-2,3}                     # TP2; indices as nvidia-smi lists them
+GPUS=${GPUS:-0,1}                     # TP2; indices as nvidia-smi lists them
 CONCURRENCY=${CONCURRENCY:-8}         # fewer requests leaves more memory for KV pages
 CORE=${CORE:-/data/flare-runtime/glm-steam-320b-tp2.safetensors}
 HOST=${HOST:-0.0.0.0}
