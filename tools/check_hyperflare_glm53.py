@@ -350,13 +350,12 @@ def load_dir_tensors(d: Path) -> tuple[dict, dict, list[str]]:
         errors.append(f"index metadata.total_size must be a positive int, got {total!r}")
     tensors, owner = {}, {}
     files = sorted(set(index["weight_map"].values()))
-    size = 0
+    nbytes = 0
     for f in files:
         p = d / f
         if not p.is_file():
             errors.append(f"index names missing shard {f}")
             continue
-        size += p.stat().st_size
         with open(p, "rb") as fh:
             n = struct.unpack("<Q", fh.read(8))[0]
             hdr = json.loads(fh.read(n))
@@ -365,12 +364,15 @@ def load_dir_tensors(d: Path) -> tuple[dict, dict, list[str]]:
                 continue
             tensors[k] = (v["dtype"], v["shape"])
             owner[k] = f
+            nbytes += v["data_offsets"][1] - v["data_offsets"][0]
             if index["weight_map"].get(k) != f:
                 errors.append(f"{f} holds {k}, which the index maps to {index['weight_map'].get(k)}")
     if set(index["weight_map"]) - set(tensors):
         errors.append(f"{len(set(index['weight_map']) - set(tensors))} indexed tensors are in no shard")
-    if type(total) is int and total != size:
-        errors.append(f"index total_size {total} != shard bytes {size}")
+    # ignition's rule: the declared size covers every tensor's bytes (ours
+    # declares whole shard files, NVIDIA's the tensor bytes; both pass).
+    if type(total) is int and total < nbytes:
+        errors.append(f"index total_size {total} < tensor bytes {nbytes}")
     return tensors, owner, errors
 
 

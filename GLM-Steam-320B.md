@@ -216,7 +216,10 @@ git clone https://github.com/NVIDIA/hyperflare-inference ~/src/hyperflare-infere
 cd ~/src/hyperflare-inference && cargo build --release --manifest-path flare-cli/Cargo.toml
 ```
 
-Both track `main`. Record the commits you serve with:
+Both track `main`. `uv sync` installs `ignition` from `NVIDIA/hyperflare-inference@main` too, so the `flare` you build
+must be the **same hyperflare-inference commit** as that `ignition`, or `flare run` can reject a fresh core. After any
+update, check out the commit `uv sync` resolved (`grep -A3 'name = "ignition"' ~/src/hyperflare-recipes/uv.lock`) in
+`~/src/hyperflare-inference` and rebuild. Record the commits you serve with:
 
 ```bash
 git -C ~/src/hyperflare-recipes rev-parse HEAD
@@ -271,8 +274,12 @@ Images go through the replicated vision tower: up to 4 per request, 32 MiB each.
    tests, not KLD. (`make_kld_eval_set.py` reads `{"text"}` rows only and does not apply here.) Compare the `max` and
    `mse` builds this way. Two things to settle:
    - The reference is FP8 served by vLLM at TP4.
-   - `kld_eval.py` needs `prompt_logprobs` from `/v1/completions`. The glm53 recipe declares prompt-logprob graphs; see
-     `ignition export --help` for the flag, and confirm Flare returns them before relying on cross-runtime KLD.
+   - `kld_eval.py` needs `prompt_logprobs` from `/v1/completions`. Flare returns them in vLLM's schema only from a
+     core exported with `--prompt-logprobs`, and rejects more than 20 per token (HTTP 400). Pass **`-k 20`** to both
+     collects, the FP8 vLLM reference included, so the reference does not have to be rerun.
+   - Export a separate core for KLD (`CORE=…-kld.safetensors scripts/serve_glm_steam_hyperflare.sh --prompt-logprobs`).
+     That flag adds scored-prefill graphs and turns off a prefill memory saving, so at TP2 it may also need `--no-mtp`,
+     `--language-model-only` or a lower `CONCURRENCY` (or export it at TP4).
 4. `tools/longform_ab.py` for creative/RP.
 
 ## Known risks

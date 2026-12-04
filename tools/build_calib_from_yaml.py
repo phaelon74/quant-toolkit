@@ -686,6 +686,7 @@ def main():
                     for x in tail:
                         r = keep(x)
                         if r is not None and fingerprint(r["messages"]) not in have:
+                            have.add(fingerprint(r["messages"]))
                             kept[i].append((r, entries[i]))
                             added += 1
                     print(f"  {b}: +{added} from {source_label(entries[i])}")

@@ -40,6 +40,12 @@ def _url(repo: str, revision: str, path: str) -> str:
 def _get(url: str, rng: tuple[int, int] | None = None) -> bytes:
     headers = {"User-Agent": "quant-toolkit"}
     token = os.environ.get("HF_TOKEN")
+    if not token:
+        try:
+            from huggingface_hub import get_token  # the token `hf auth login` stored
+            token = get_token()
+        except ImportError:
+            pass
     if token:
         headers["Authorization"] = f"Bearer {token}"
     if rng:

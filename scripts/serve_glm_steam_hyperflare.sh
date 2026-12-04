@@ -39,6 +39,7 @@ for f in "$IGNITION" "$PY" "$FLARE"; do
 done
 
 echo "=== preflight ==="
+[[ "$GPUS" =~ ^[0-9]+(,[0-9]+)*$ ]] || { echo "GPUS must be a comma list, e.g. 0,1"; exit 1; }
 "$PY" tools/check_hyperflare_glm53.py "$MODEL" --tp "$(tr -cd , <<< "$GPUS" | wc -c | awk '{print $1 + 1}')"
 
 if [ ! -f "$CORE" ]; then
@@ -46,8 +47,9 @@ if [ ! -f "$CORE" ]; then
     nvidia-smi --query-gpu=index,name,memory.used --format=csv
     LOG=$(mktemp -t glm-steam-export.XXXXXX.log)
     "$IGNITION" export "$MODEL" --gpus "$GPUS" --max-concurrency "$CONCURRENCY" "$@" 2>&1 | tee "$LOG"
-    # Export prints the cache entry it published; take the last existing directory it names.
-    ENTRY=$(grep -oE '/[^[:space:]"'"'"']+' "$LOG" | while read -r p; do [ -d "$p" ] && echo "$p"; done | tail -1)
+    # Export ends with "Exported cache entry: <dir>"; fall back to the last existing directory it names.
+    ENTRY=$(sed -n 's/^Exported cache entry: //p' "$LOG" | tail -1)
+    [ -d "$ENTRY" ] || ENTRY=$(grep -oE '/[^[:space:]"'"'"']+' "$LOG" | while read -r p; do [ -d "$p" ] && echo "$p"; done | tail -1)
     if [ -z "$ENTRY" ]; then
         echo "Could not find the cache entry in $LOG. Run: $IGNITION convert CACHE_ENTRY --form packed --output $CORE"
         exit 1
@@ -55,6 +57,7 @@ if [ ! -f "$CORE" ]; then
     echo "=== convert $ENTRY -> $CORE ==="
     mkdir -p "$(dirname "$CORE")"
     "$IGNITION" convert "$ENTRY" --form packed --output "$CORE"
+    rm -f "$LOG"
 fi
 
 echo "=== run ==="

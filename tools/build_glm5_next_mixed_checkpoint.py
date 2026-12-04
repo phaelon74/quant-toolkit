@@ -414,7 +414,7 @@ def parse_args():
                          "(NVIDIA's); the source's own template is kept as chat_template.finetune.jinja.")
     ap.add_argument("--no-template-check", action="store_true", help="tests only: accept any chat template")
     ap.add_argument("--diff-against", type=Path, default=None, help="Reference headers .jsonl to match tensor-for-tensor.")
-    ap.add_argument("--weight-scale-method", choices=["mse", "max"], default="mse")
+    ap.add_argument("--weight-scale-method", choices=["mse", "max"], default="max")
     ap.add_argument("--mse-candidates", type=int, default=24)
     ap.add_argument("--inputscales-shard", default="model-inputscales.safetensors",
                     help="Put every input_scale in this one file, as the references do. Empty string = inline.")
