@@ -4,13 +4,13 @@
 # runtime core and cannot export one. Export the core on the host first:
 #
 #   MODEL=/media/fmodels2/TheHouseOfTheDude/GLM-Steam-320B-A18B-v2/nvfp4-csf GPUS=0,1 \
-#   CORE=/media/fmodels2/containers/glm-steam-flare/cores/glm-steam-320b-tp2.safetensors \
+#   CORE=/media/fmodels2/containers/glm-steam/cores/glm-steam-320b-tp2.safetensors \
 #   EXPORT_ONLY=1 scripts/serve_glm_steam_hyperflare.sh
 #
 # The image's flare must be the same hyperflare-inference commit as the ignition
 # that exported the core, or newer and compatible (see GLM-Steam-320B.md).
 #
-# Directory layout under /media/fmodels2/containers/glm-steam-flare (readable by
+# Directory layout under /media/fmodels2/containers/glm-steam (readable by
 # the image's user, UID/GID 10001):
 #   cores/glm-steam-320b-tp2.safetensors   the packed core              (read only)
 #   keys/publisher.json                    copy of ~/.config/flare/development-publisher.json
@@ -54,10 +54,10 @@ services:
               capabilities: [gpu]
 
     volumes:
-      - /media/fmodels2/containers/glm-steam-flare/cores:/cores:ro
-      - /media/fmodels2/containers/glm-steam-flare/keys:/keys:ro
-      - /media/fmodels2/containers/glm-steam-flare/secrets:/secrets:ro
-      - /media/fmodels2/containers/glm-steam-flare/state:/state
+      - /media/fmodels2/containers/glm-steam/cores:/cores:ro
+      - /media/fmodels2/containers/glm-steam/keys:/keys:ro
+      - /media/fmodels2/containers/glm-steam/secrets:/secrets:ro
+      - /media/fmodels2/containers/glm-steam/state:/state
 
     command:
       - run
