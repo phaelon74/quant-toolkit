@@ -244,6 +244,12 @@ The script:
 
 Pass extra `ignition export` flags as arguments.
 
+**Container.** `ghcr.io/local-inference-lab/flare` contains only the `flare` binary, so export on the host with
+`EXPORT_ONLY=1` (the script stops once `$CORE` is written), then serve it with
+`deploy/glm-steam-flare/docker-compose.yaml`; its header lists the directories, the signing profile and the first
+interactive start. The image's `org.opencontainers.image.revision` label names its hyperflare-inference commit: use the
+same commit for `ignition` as for the image (or an image built from a newer, compatible commit).
+
 **Memory and context.** The recipe's logical context is 1,048,576 tokens. KV pages fill whatever memory is free after
 graph capture. At TP2 each GPU holds ~84 GiB of weights plus ~6.5 GiB of graphs, leaving ~5 GiB on a 95.6 GiB card.
 1M tokens of sparse-attention pages cost ~3.3 GiB per GPU at TP2, and each request's state row is ~80 MB.

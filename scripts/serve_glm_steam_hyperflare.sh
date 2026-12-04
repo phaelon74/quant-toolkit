@@ -18,6 +18,9 @@
 #   $FLARE        flare binary built from NVIDIA/hyperflare-inference (flare-cli)
 #
 # Steps whose output exists are skipped; delete $CORE to re-export.
+# EXPORT_ONLY=1 stops after step 3, for serving $CORE from the Flare container
+# (ghcr.io/local-inference-lab/flare holds only the flare binary, so the export
+# runs here; see deploy/glm-steam-flare/docker-compose.yaml).
 # Extra arguments go to `ignition export` (e.g. --no-mtp, --language-model-only).
 set -euo pipefail
 cd "$(dirname "$0")/.."
@@ -31,10 +34,13 @@ CORE=${CORE:-/data/flare-runtime/glm-steam-320b-tp2.safetensors}
 HOST=${HOST:-0.0.0.0}
 PORT=${PORT:-8001}
 API_KEY_FILE=${API_KEY_FILE:-}        # a file holding the serving key; never put the key itself here
+SERVED_NAME=${SERVED_NAME:-GLM-Steam-320B-A18B-v2}   # /v1/models alias (the core's own is GLM-5.3-Flash)
+EXPORT_ONLY=${EXPORT_ONLY:-}
 
 IGNITION="$HF_RECIPES/.venv/bin/ignition"
 PY="$HF_RECIPES/.venv/bin/python"
-for f in "$IGNITION" "$PY" "$FLARE"; do
+NEED=("$IGNITION" "$PY"); [ -z "$EXPORT_ONLY" ] && NEED+=("$FLARE")
+for f in "${NEED[@]}"; do
     [ -x "$f" ] || { echo "missing $f: install Hyperflare first (GLM-Steam-320B.md)"; exit 1; }
 done
 
@@ -60,7 +66,12 @@ if [ ! -f "$CORE" ]; then
     rm -f "$LOG"
 fi
 
+if [ -n "$EXPORT_ONLY" ]; then
+    echo "Core ready: $CORE"
+    exit 0
+fi
+
 echo "=== run ==="
 KEY=()
 [ -n "$API_KEY_FILE" ] && KEY=(--api-key-file "$API_KEY_FILE")
-exec "$FLARE" run "$CORE" --gpus "$GPUS" --host "$HOST" --port "$PORT" "${KEY[@]}"
+exec "$FLARE" run "$CORE" --gpus "$GPUS" --host "$HOST" --port "$PORT" --served-model-name "$SERVED_NAME" "${KEY[@]}"

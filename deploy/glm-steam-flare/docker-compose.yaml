@@ -1,0 +1,84 @@
+# GLM-Steam-320B-A18B-v2 NVFP4/CSF on Hyperflare (Flare), TP2 on host GPUs 0,1.
+#
+# The Flare image contains only the `flare` binary: it replays a prepared
+# runtime core and cannot export one. Export the core on the host first:
+#
+#   MODEL=/media/fmodels2/TheHouseOfTheDude/GLM-Steam-320B-A18B-v2/nvfp4-csf GPUS=0,1 \
+#   CORE=/media/fmodels2/containers/glm-steam-flare/cores/glm-steam-320b-tp2.safetensors \
+#   EXPORT_ONLY=1 scripts/serve_glm_steam_hyperflare.sh
+#
+# The image's flare must be the same hyperflare-inference commit as the ignition
+# that exported the core, or newer and compatible (see GLM-Steam-320B.md).
+#
+# Directory layout under /media/fmodels2/containers/glm-steam-flare (readable by
+# the image's user, UID/GID 10001):
+#   cores/glm-steam-320b-tp2.safetensors   the packed core              (read only)
+#   keys/publisher.json                    copy of ~/.config/flare/development-publisher.json
+#   secrets/api-key                        the serving key, one line     (read only)
+#   state/                                 trust store, writable by 10001
+#
+# First start is interactive (the core is signed by your local development key):
+#   docker compose run --rm glm-steam-flare      # type: local-development, then Ctrl-C
+# After that:
+#   docker compose up -d && docker compose logs -f
+
+# Its own project name: sharing "lil-inference" from another directory would
+# make compose treat glm53 and qwen38-flare as orphans of this file.
+name: glm-steam
+
+services:
+
+  glm-steam-flare:
+    image: ghcr.io/local-inference-lab/flare:release   # pin @sha256:... once the revision matches
+    container_name: lil-glm-steam-flare-tp2
+
+    restart: unless-stopped
+    stop_grace_period: 60s        # flare is PID 1 and drains on SIGTERM
+
+    stdin_open: true              # first-use publisher acceptance only
+    tty: true
+
+    network_mode: host            # like glm53; flare listens on the --port below
+
+    ulimits:
+      memlock:
+        soft: -1
+        hard: -1
+
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              device_ids: ["0", "1"]
+              capabilities: [gpu]
+
+    volumes:
+      - /media/fmodels2/containers/glm-steam-flare/cores:/cores:ro
+      - /media/fmodels2/containers/glm-steam-flare/keys:/keys:ro
+      - /media/fmodels2/containers/glm-steam-flare/secrets:/secrets:ro
+      - /media/fmodels2/containers/glm-steam-flare/state:/state
+
+    command:
+      - run
+      - /cores/glm-steam-320b-tp2.safetensors
+
+      - --gpus                    # container-local indices: host GPUs 0,1
+      - "0,1"
+
+      - --publisher-keys
+      - /keys/publisher.json
+      - --trust-store
+      - /state/trust.toml
+
+      - --served-model-name
+      - GLM-Steam-320B-A18B-v2
+
+      - --api-key-file
+      - /secrets/api-key
+
+      - --host
+      - 0.0.0.0
+      - --port
+      - "8003"                    # 8001 = glm53 vLLM, 8002 = qwen38-flare
+      - --no-advertise
