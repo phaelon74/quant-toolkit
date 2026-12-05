@@ -237,8 +237,11 @@ What exported:
 - FlashInfer `5a8ceed8` patched by hand: `experimental/b12x/.../catalog.py` and `comm/pcie/_preparation.py` must
   declare `__b12x_source_dependencies__` (fixed upstream in `fb816e742`).
 - `liburing-dev` installed (io_uring bounce reads).
-- `--no-mtp`: with MTP, warming the speculative graphs hits `cudaErrorIllegalAddress` in the MXFP8 GEMV on KDA
-  `input_proj`. Every non-speculative graph passes.
+- `--no-mtp` with the default `--mtp lossless` layout: warming the speculative graphs hits
+  `cudaErrorIllegalAddress`. With `CUDA_LAUNCH_BLOCKING=1` the fault is in the MTP layer's MLA query chain (cuBLAS
+  absorb after the block-FP8 `q_b_proj`), a path NVIDIA's qualified layout never takes. FlashInfer `a1940f14` does
+  not fix it. For MTP, convert L45 to NVIDIA's MXFP8 (identical to a `--mtp nvidia` build, CPU, minutes):
+  `python tools/patch_glm_mtp_layout.py nvfp4-csf --out nvfp4-csf-mtpnv`, then export that directory.
 
 ## Serve
 
